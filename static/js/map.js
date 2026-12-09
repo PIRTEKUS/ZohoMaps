@@ -476,7 +476,7 @@ function focusMapOnAssignedBounds(bounds) {
     }, 150);
 }
 
-const INITIAL_HOME_RADIUS_MILES = 5.0;
+const INITIAL_HOME_RADIUS_MILES = 1.8;
 
 function buildRadiusBounds(centerPos, radiusMiles = INITIAL_HOME_RADIUS_MILES) {
     const lat = Number(centerPos.lat);
