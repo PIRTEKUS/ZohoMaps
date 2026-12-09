@@ -396,6 +396,20 @@ function getAssignedFranchiseLatLngBounds() {
                 extendFromBoundary(window.franchiseBoundaries[key]);
             }
         });
+        if (bounds.isEmpty() && Array.isArray(window.userFranchiseNames) && window.userFranchiseNames.length > 0) {
+            const nameSet = new Set(
+                window.userFranchiseNames
+                    .map(n => String(n || '').trim().toLowerCase())
+                    .filter(Boolean)
+            );
+            Object.values(window.franchiseBoundaries).forEach(b => {
+                if (!b || typeof b !== 'object') return;
+                const bName = String(b.name || b.franchise_name || '').trim().toLowerCase();
+                if (bName && nameSet.has(bName)) {
+                    extendFromBoundary(b);
+                }
+            });
+        }
     }
 
     // Fallback: fit cached global record bounds for the assigned franchise(s) if no KML boundary is stored
@@ -403,8 +417,21 @@ function getAssignedFranchiseLatLngBounds() {
     if (bounds.isEmpty() && fb &&
         Number.isFinite(Number(fb.min_lat)) && Number.isFinite(Number(fb.max_lat)) &&
         Number.isFinite(Number(fb.min_lng)) && Number.isFinite(Number(fb.max_lng))) {
-        bounds.extend(new google.maps.LatLng(Number(fb.min_lat), Number(fb.min_lng)));
-        bounds.extend(new google.maps.LatLng(Number(fb.max_lat), Number(fb.max_lng)));
+        let minLat = Number(fb.min_lat);
+        let maxLat = Number(fb.max_lat);
+        let minLng = Number(fb.min_lng);
+        let maxLng = Number(fb.max_lng);
+        // Guard against single-franchise outlier bounds stretching across continents
+        if (window.userFranchiseIds.length === 1 && ((maxLat - minLat) > 6.0 || (maxLng - minLng) > 8.0)) {
+            const midLat = (minLat + maxLat) / 2.0;
+            const midLng = (minLng + maxLng) / 2.0;
+            minLat = midLat - 0.35;
+            maxLat = midLat + 0.35;
+            minLng = midLng - 0.35;
+            maxLng = midLng + 0.35;
+        }
+        bounds.extend(new google.maps.LatLng(minLat, minLng));
+        bounds.extend(new google.maps.LatLng(maxLat, maxLng));
     }
 
     return bounds.isEmpty() ? null : bounds;

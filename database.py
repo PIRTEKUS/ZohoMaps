@@ -572,7 +572,12 @@ def purge_user_cached_records(user_identifiers):
 
 
 def get_franchise_records_bounds(franchise_ids):
-    """Return {'min_lat', 'max_lat', 'min_lng', 'max_lng'} across global records for franchise_ids."""
+    """Return outlier-resistant {'min_lat', 'max_lat', 'min_lng', 'max_lng'} for franchise_ids.
+
+    Uses per-franchise median + core-cluster (within +/-0.85 deg of median, P5..P95)
+    so mis-geocoded international/out-of-state outliers never stretch auto-center bounds
+    across the globe when no KML boundary polygon exists.
+    """
     cleaned = []
     seen = set()
     for raw_fid in (franchise_ids or []):
@@ -585,30 +590,86 @@ def get_franchise_records_bounds(franchise_ids):
     if not cleaned:
         return None
 
+    def _percentile(sorted_vals, pct):
+        if not sorted_vals:
+            return None
+        idx = int(round((len(sorted_vals) - 1) * pct))
+        idx = max(0, min(len(sorted_vals) - 1, idx))
+        return sorted_vals[idx]
+
     conn = get_db_connection()
     try:
         placeholders = ', '.join(['?' for _ in cleaned])
-        row = exec_query(
+        rows = exec_query(
             conn,
-            f"""SELECT MIN(lat) AS min_lat, MAX(lat) AS max_lat,
-                       MIN(lng) AS min_lng, MAX(lng) AS max_lng,
-                       COUNT(*) AS cnt
+            f"""SELECT franchise_id, lat, lng
                 FROM module_records
                 WHERE user_id IN ('__global__', 'global')
                   AND franchise_id IN ({placeholders})
                   AND lat IS NOT NULL AND lng IS NOT NULL""",
             tuple(cleaned),
-            fetchone=True
+            fetchall=True
         )
-        if not row or not row['cnt']:
+        pts_by_fid = {}
+        for row in (rows or []):
+            fid = str(row['franchise_id'] or '').strip()
+            try:
+                lat = float(row['lat'])
+                lng = float(row['lng'])
+            except (ValueError, TypeError):
+                continue
+            if -90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0:
+                pts_by_fid.setdefault(fid, []).append((lat, lng))
+
+        if not pts_by_fid:
             return None
-        if any(row[k] is None for k in ('min_lat', 'max_lat', 'min_lng', 'max_lng')):
+
+        union_min_lat = None
+        union_max_lat = None
+        union_min_lng = None
+        union_max_lng = None
+
+        for pts in pts_by_fid.values():
+            all_lats = sorted(p[0] for p in pts)
+            all_lngs = sorted(p[1] for p in pts)
+            med_lat = _percentile(all_lats, 0.5)
+            med_lng = _percentile(all_lngs, 0.5)
+
+            core = [
+                p for p in pts
+                if abs(p[0] - med_lat) <= 0.85 and abs(p[1] - med_lng) <= 0.85
+            ]
+            if len(core) >= 3:
+                core_lats = sorted(p[0] for p in core)
+                core_lngs = sorted(p[1] for p in core)
+                f_min_lat = _percentile(core_lats, 0.05)
+                f_max_lat = _percentile(core_lats, 0.95)
+                f_min_lng = _percentile(core_lngs, 0.05)
+                f_max_lng = _percentile(core_lngs, 0.95)
+            else:
+                f_min_lat, f_max_lat = med_lat - 0.12, med_lat + 0.12
+                f_min_lng, f_max_lng = med_lng - 0.15, med_lng + 0.15
+
+            if (f_max_lat - f_min_lat) < 0.05:
+                mid_lat = (f_min_lat + f_max_lat) / 2.0
+                f_min_lat, f_max_lat = mid_lat - 0.05, mid_lat + 0.05
+            if (f_max_lng - f_min_lng) < 0.05:
+                mid_lng = (f_min_lng + f_max_lng) / 2.0
+                f_min_lng, f_max_lng = mid_lng - 0.05, mid_lng + 0.05
+
+            union_min_lat = f_min_lat if union_min_lat is None else min(union_min_lat, f_min_lat)
+            union_max_lat = f_max_lat if union_max_lat is None else max(union_max_lat, f_max_lat)
+            union_min_lng = f_min_lng if union_min_lng is None else min(union_min_lng, f_min_lng)
+            union_max_lng = f_max_lng if union_max_lng is None else max(union_max_lng, f_max_lng)
+
+        if union_min_lat is None:
             return None
+
         return {
-            'min_lat': float(row['min_lat']),
-            'max_lat': float(row['max_lat']),
-            'min_lng': float(row['min_lng']),
-            'max_lng': float(row['max_lng']),
+            'min_lat': float(union_min_lat),
+            'max_lat': float(union_max_lat),
+            'min_lng': float(union_min_lng),
+            'max_lng': float(union_max_lng),
         }
     finally:
         conn.close()
