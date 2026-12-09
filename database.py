@@ -371,66 +371,122 @@ def get_module_config(user_id, module_name):
 
 def save_module_config(user_id, module_name, location_type, field_mappings, marker_color, marker_icon='pin', is_shared=False):
     conn = get_db_connection()
-    field_mappings_str = json.dumps(field_mappings)
-    
-    exec_query(conn, '''
-        INSERT INTO module_config (user_id, module_name, location_type, field_mappings, marker_color, marker_icon, is_shared)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(user_id, module_name) DO UPDATE SET
-            location_type=EXCLUDED.location_type,
-            field_mappings=EXCLUDED.field_mappings,
-            marker_color=EXCLUDED.marker_color,
-            marker_icon=EXCLUDED.marker_icon,
-            is_shared=EXCLUDED.is_shared
-    ''', (str(user_id), module_name, location_type, field_mappings_str, marker_color, marker_icon, 1 if is_shared else 0))
-    
-    conn.commit()
-    conn.close()
+    try:
+        field_mappings_str = json.dumps(field_mappings)
+        if is_shared:
+            # Enforce at most ONE shared config per module_name across all users
+            exec_query(
+                conn,
+                'UPDATE module_config SET is_shared = 0 WHERE module_name = ? AND user_id != ? AND is_shared = 1',
+                (module_name, str(user_id))
+            )
 
-def get_shared_configs():
-    conn = get_db_connection()
-    configs = exec_query(conn, 'SELECT * FROM module_config WHERE is_shared = 1', fetchall=True)
-    conn.close()
-    
-    results = []
-    for row in configs:
+        exec_query(conn, '''
+            INSERT INTO module_config (user_id, module_name, location_type, field_mappings, marker_color, marker_icon, is_shared)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, module_name) DO UPDATE SET
+                location_type=EXCLUDED.location_type,
+                field_mappings=EXCLUDED.field_mappings,
+                marker_color=EXCLUDED.marker_color,
+                marker_icon=EXCLUDED.marker_icon,
+                is_shared=EXCLUDED.is_shared
+        ''', (str(user_id), module_name, location_type, field_mappings_str, marker_color, marker_icon, 1 if is_shared else 0))
+
+        if not IS_POSTGRES:
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def _dedupe_shared_config_rows(rows, conn):
+    """Deduplicate shared module_config rows by module_name, preferring Admin-owned rows."""
+    if not rows:
+        return []
+
+    admin_uids = set()
+    try:
+        a_rows = exec_query(
+            conn,
+            "SELECT id FROM app_users WHERE LOWER(profile) IN ('administrator', 'admin') OR LOWER(role) IN ('administrator', 'admin')",
+            fetchall=True
+        )
+        admin_uids = {str(r['id']).strip() for r in (a_rows or []) if r.get('id')}
+    except Exception:
+        admin_uids = set()
+
+    chosen_by_module = {}
+    order = []
+    for row in rows:
         r = dict(row)
-        r['field_mappings'] = json.loads(r['field_mappings'])
+        mod = r.get('module_name')
+        if not mod:
+            continue
+        uid = str(r.get('user_id') or '').strip()
+        is_owner_admin = uid in admin_uids
+        if mod not in chosen_by_module:
+            order.append(mod)
+            chosen_by_module[mod] = (r, is_owner_admin)
+        else:
+            _, prev_is_admin = chosen_by_module[mod]
+            if is_owner_admin and not prev_is_admin:
+                chosen_by_module[mod] = (r, True)
+
+    results = []
+    for mod in order:
+        r, _ = chosen_by_module[mod]
+        if isinstance(r.get('field_mappings'), str):
+            r['field_mappings'] = json.loads(r['field_mappings'])
         results.append(r)
     return results
 
+
+def get_shared_configs():
+    conn = get_db_connection()
+    try:
+        configs = exec_query(conn, 'SELECT * FROM module_config WHERE is_shared = 1', fetchall=True)
+        return _dedupe_shared_config_rows(configs, conn)
+    finally:
+        conn.close()
+
+
 def get_effective_configs(user_id, is_admin=False):
     conn = get_db_connection()
-    if not is_admin:
-        # Standard users ONLY get configurations set and shared by admins.
-        # Flushes any old private configs they might have to enforce the admin shared defaults.
-        try:
-            exec_query(conn, 'DELETE FROM module_config WHERE user_id = ?', (str(user_id),))
-            conn.commit()
-        except Exception:
-            conn.rollback()
+    try:
+        if not is_admin:
+            # Standard users ONLY get configurations set and shared by admins.
+            # Flushes any old private configs they might have to enforce the admin shared defaults.
+            try:
+                exec_query(conn, 'DELETE FROM module_config WHERE user_id = ? AND is_shared = 0', (str(user_id),))
+                if not IS_POSTGRES:
+                    conn.commit()
+            except Exception:
+                if not IS_POSTGRES:
+                    conn.rollback()
 
-        shared = exec_query(conn, 'SELECT * FROM module_config WHERE is_shared = 1', fetchall=True)
+            shared = exec_query(conn, 'SELECT * FROM module_config WHERE is_shared = 1', fetchall=True)
+            return _dedupe_shared_config_rows(shared, conn)
+        else:
+            # Admin gets their own configs, plus deduplicated shared configs for modules they don't own
+            own = exec_query(conn, 'SELECT * FROM module_config WHERE user_id = ?', (str(user_id),), fetchall=True)
+            own_modules = set()
+            results = []
+            for row in (own or []):
+                r = dict(row)
+                mod = r.get('module_name')
+                if not mod or mod in own_modules:
+                    continue
+                own_modules.add(mod)
+                if isinstance(r.get('field_mappings'), str):
+                    r['field_mappings'] = json.loads(r['field_mappings'])
+                results.append(r)
+
+            shared = exec_query(conn, 'SELECT * FROM module_config WHERE is_shared = 1 AND user_id != ?', (str(user_id),), fetchall=True)
+            for r in _dedupe_shared_config_rows(shared, conn):
+                if r.get('module_name') not in own_modules:
+                    results.append(r)
+            return results
+    finally:
         conn.close()
-        results = []
-        for row in shared:
-            r = dict(row)
-            r['field_mappings'] = json.loads(r['field_mappings'])
-            results.append(r)
-        return results
-    else:
-        # Admin gets their own configs, plus any shared configs they don't own
-        own = exec_query(conn, 'SELECT * FROM module_config WHERE user_id = ?', (str(user_id),), fetchall=True)
-        own_modules = {r['module_name'] for r in own}
-        shared = exec_query(conn, 'SELECT * FROM module_config WHERE is_shared = 1 AND user_id != ?', (str(user_id),), fetchall=True)
-        conn.close()
-        
-        results = []
-        for row in list(own) + [r for r in shared if r['module_name'] not in own_modules]:
-            r = dict(row)
-            r['field_mappings'] = json.loads(r['field_mappings'])
-            results.append(r)
-        return results
 
 def delete_module_config(user_id, module_name):
     conn = get_db_connection()

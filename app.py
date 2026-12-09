@@ -1180,7 +1180,9 @@ def get_fields(module_name):
 def save_config():
     if 'access_token' not in session:
         return jsonify({'error': 'Unauthorized'}), 401
-    
+    if not session.get('is_admin', False):
+        return jsonify({'error': 'Admin only'}), 403
+
     data = request.json
     try:
         database.save_module_config(
@@ -1190,7 +1192,7 @@ def save_config():
             field_mappings=data['field_mappings'],
             marker_color=data['marker_color'],
             marker_icon=data.get('marker_icon', 'pin'),
-            is_shared=data.get('is_shared', False)
+            is_shared=bool(data.get('is_shared', False))
         )
         return jsonify({'success': True})
     except Exception as e:

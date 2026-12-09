@@ -1089,7 +1089,15 @@ function updateLegend(data) {
     const moduleCounts = {};
     data.forEach(item => { moduleCounts[item.module] = (moduleCounts[item.module] || 0) + 1; });
 
-    let configuredModules = window.configuredModules || [];
+    let rawConfiguredModules = window.configuredModules || [];
+    const seenModuleNames = new Set();
+    let configuredModules = [];
+    for (let cfg of rawConfiguredModules) {
+        const key = String(cfg?.module_name || '').trim();
+        if (!key || seenModuleNames.has(key)) continue;
+        seenModuleNames.add(key);
+        configuredModules.push(cfg);
+    }
     const moduleColorByLabel = {};
     for (let cfg of configuredModules) {
         moduleColorByLabel[cfg.module_name] = cfg.marker_color;
@@ -1108,7 +1116,7 @@ function updateLegend(data) {
         const apiName = config.module_name;
 
         // Resolve display label = what item.module holds in server data (must match for the filter to work)
-        // Try: exact api_name key, then module_label, then fuzzy match (underscore vs space)
+        // Try: exact api_name key, then module_label, then fuzzy match (underscore vs space), then configured module_label
         const displayLabel = moduleCounts[apiName] !== undefined
             ? apiName
             : (config.module_label && moduleCounts[config.module_label] !== undefined
@@ -1116,7 +1124,7 @@ function updateLegend(data) {
                 : (Object.keys(moduleCounts).find(k =>
                     k.replace(/[_\s]/g, '').toLowerCase() ===
                     apiName.replace(/[_\s]/g, '').toLowerCase()
-                  ) || apiName));
+                  ) || config.module_label || apiName));
 
         const color       = config.marker_color || moduleColorByLabel[displayLabel] || moduleColorByLabel[apiName] || '#4f46e5';
         const count       = moduleCounts[displayLabel] || 0;
