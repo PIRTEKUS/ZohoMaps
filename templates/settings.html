@@ -1310,11 +1310,14 @@
                             Inspect which franchise locations each user can view. Reset detection or manually override access.
                         </p>
                     </div>
-                    <div style="display:flex; gap:0.75rem; align-items:center;">
+                    <div style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
                         <span id="ufa-total-summary" style="font-size:0.8rem; color:#c084fc; background:rgba(168,85,247,0.1); border:1px solid rgba(168,85,247,0.3); padding:0.3rem 0.8rem; border-radius:12px; font-weight:600;">
                             Loading users...
                         </span>
-                        <button type="button" onclick="loadUserFranchiseAccess(true)" style="padding:0.45rem 1rem; background:rgba(168,85,247,0.15); border:1px solid rgba(168,85,247,0.4); color:#c084fc; border-radius:7px; cursor:pointer; font-size:0.82rem; font-weight:600;" title="Bust cache and reload users directly from Zoho CRM">
+                        <button type="button" onclick="openPreAssignUserModal()" style="padding:0.45rem 0.9rem; background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.4); color:#6ee7b7; border-radius:7px; cursor:pointer; font-size:0.82rem; font-weight:600;" title="Pre-assign franchise access by email before a user logs in">
+                            ➕ Pre-Assign User
+                        </button>
+                        <button type="button" onclick="loadUserFranchiseAccess(true)" style="padding:0.45rem 1rem; background:rgba(168,85,247,0.15); border:1px solid rgba(168,85,247,0.4); color:#c084fc; border-radius:7px; cursor:pointer; font-size:0.82rem; font-weight:600;" title="Bust cache and reload Regular &amp; Team users directly from Zoho CRM">
                             ⚡ Force Reload Zoho Users
                         </button>
                         <a href="/api/admin/debug-crm-users" target="_blank" rel="noopener noreferrer" style="display:inline-flex; align-items:center; gap:4px; padding:0.45rem 0.75rem; background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.35); color:#38bdf8; border-radius:7px; font-size:0.8rem; font-weight:600; text-decoration:none;" title="Inspect raw Zoho API user responses and diagnose pagination">
@@ -1430,6 +1433,18 @@
                 <p style="font-size:0.82rem; color:#94a3b8; margin:0 0 1rem 0; line-height:1.5;">
                     Select the exact franchise location(s) this user is permitted to see on the map. This overrides automatic Zoho territory detection and guarantees they only access the chosen locations.
                 </p>
+
+                <!-- Pre-Assign New User Inputs (shown only when + Pre-Assign User is clicked) -->
+                <div id="uom-preassign-fields" style="display:none; grid-template-columns: 1fr 1fr; gap:0.75rem; margin-bottom:1rem; padding:0.85rem; border-radius:8px; background:rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.25);">
+                    <div>
+                        <label style="display:block; font-size:0.74rem; color:#6ee7b7; font-weight:600; margin-bottom:0.25rem;">User Email *</label>
+                        <input type="email" id="uom-preassign-email" placeholder="user@pirtekwi.com" style="width:100%; padding:0.45rem 0.7rem; border-radius:6px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.45); color:#fff; font-size:0.82rem; outline:none;">
+                    </div>
+                    <div>
+                        <label style="display:block; font-size:0.74rem; color:#cbd5e1; font-weight:600; margin-bottom:0.25rem;">Display Name (optional)</label>
+                        <input type="text" id="uom-preassign-name" placeholder="e.g. Charles Schermer" style="width:100%; padding:0.45rem 0.7rem; border-radius:6px; border:1px solid rgba(255,255,255,0.15); background:rgba(0,0,0,0.45); color:#fff; font-size:0.82rem; outline:none;">
+                    </div>
+                </div>
 
                 <!-- Search and bulk controls -->
                 <div style="display:flex; gap:0.75rem; align-items:center; margin-bottom:1rem; flex-wrap:wrap;">
@@ -1585,6 +1600,7 @@ function renderUserFranchiseAccessTable(users) {
     let multiCount = 0;
     let zeroCount = 0;
     let headOfficeCount = 0;
+    let teamUserCount = 0;
 
     const rowsHtml = validUsers.map(u => {
         const fCount = (u.franchises || []).length;
@@ -1601,7 +1617,8 @@ function renderUserFranchiseAccessTable(users) {
         if (isHeadOffice) headOfficeCount++;
 
         const isAdmin = Boolean(u.is_admin);
-        const isTeamUser = (u.user_type === 'Team User') || (u.type__s === 'Team User') || (u.role && String(u.role).toLowerCase().includes('team')) || (u.profile && String(u.profile).toLowerCase().includes('team')) || Boolean(u.is_lite_user);
+        const isTeamUser = (u.user_type === 'Team User') || (u.type__s === 'Team User') || (u.user_type && String(u.user_type).toLowerCase() === 'team_user') || (u.role && String(u.role).toLowerCase().includes('team')) || (u.profile && String(u.profile).toLowerCase().includes('team')) || Boolean(u.is_lite_user);
+        if (isTeamUser) teamUserCount++;
         const isTeam = isTeamUser || (!isAdmin && !isHeadOffice);
 
         // Franchises tags
@@ -1699,7 +1716,7 @@ function renderUserFranchiseAccessTable(users) {
     tbody.innerHTML = rowsHtml.join('');
 
     if (summary) {
-        summary.textContent = `${validUsers.length} Users (${headOfficeCount} Head Office, ${overrideCount} Overridden, ${multiCount} Multi-Franchise, ${zeroCount} Empty)`;
+        summary.textContent = `${validUsers.length} Users (${teamUserCount} Team Users, ${headOfficeCount} Head Office, ${overrideCount} Overridden, ${multiCount} Multi-Franchise, ${zeroCount} Empty)`;
     }
 
     filterUserFranchiseAccessTable();
@@ -1801,36 +1818,17 @@ async function repairUserFranchiseAccess(userId, email, userName) {
     }
 }
 
-function openUserOverrideModal(userId, userEmail) {
-    const user = _rawUserFranchiseData.find(x => 
-        (userId && String(x.id) === String(userId)) || 
-        (userEmail && String(x.email || '').toLowerCase() === String(userEmail).toLowerCase())
-    );
-    if (!user) {
-        alert('User not found.');
-        return;
-    }
-    _currentEditingUser = user;
+let _isPreAssignMode = false;
 
-    document.getElementById('uom-user-desc').textContent = `User: ${user.name} (${user.email || user.id})`;
-
-    const clearBtn = document.getElementById('uom-clear-override-btn');
-    if (clearBtn) {
-        clearBtn.style.display = user.has_override ? 'inline-block' : 'none';
-    }
-
-    // Populate franchise checklist
-    const assignedIds = new Set((user.franchises || []).map(f => String(f.id)));
+function _populateOverrideModalCheckboxes(assignedIdsSet) {
     const listContainer = document.getElementById('uom-franchise-list');
-
     const searchInput = document.getElementById('uom-search-franchises');
     if (searchInput) searchInput.value = '';
 
     const sortedFranchises = [..._allFranchisesList].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-
     const itemsHtml = sortedFranchises.map(f => {
         const fid = String(f.id);
-        const checked = assignedIds.has(fid) ? 'checked' : '';
+        const checked = assignedIdsSet.has(fid) ? 'checked' : '';
         const safeName = (f.name || '').replace(/"/g, '&quot;');
         return `
             <label class="uom-item" data-text="${safeName.toLowerCase()} ${fid}" style="display:flex; align-items:center; gap:0.6rem; padding:0.4rem 0.6rem; border-radius:6px; cursor:pointer; font-size:0.82rem; color:#f1f5f9; margin-bottom:2px;" onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='transparent'">
@@ -1842,8 +1840,55 @@ function openUserOverrideModal(userId, userEmail) {
     });
 
     listContainer.innerHTML = itemsHtml.join('') || '<div style="padding:1rem; color:#94a3b8; text-align:center;">No franchises available.</div>';
-
     updateOverrideCounter();
+}
+
+function openPreAssignUserModal() {
+    _isPreAssignMode = true;
+    _currentEditingUser = { id: '', email: '', name: '', franchises: [], has_override: false };
+
+    document.getElementById('uom-user-desc').textContent = 'Pre-assign franchise access by email';
+    const preFields = document.getElementById('uom-preassign-fields');
+    if (preFields) preFields.style.display = 'grid';
+    const emailInput = document.getElementById('uom-preassign-email');
+    const nameInput = document.getElementById('uom-preassign-name');
+    if (emailInput) emailInput.value = '';
+    if (nameInput) nameInput.value = '';
+
+    const clearBtn = document.getElementById('uom-clear-override-btn');
+    if (clearBtn) clearBtn.style.display = 'none';
+
+    _populateOverrideModalCheckboxes(new Set());
+
+    const modal = document.getElementById('user-override-modal');
+    if (modal) modal.style.display = 'flex';
+    if (emailInput) setTimeout(() => emailInput.focus(), 50);
+}
+
+function openUserOverrideModal(userId, userEmail) {
+    const user = _rawUserFranchiseData.find(x => 
+        (userId && String(x.id) === String(userId)) || 
+        (userEmail && String(x.email || '').toLowerCase() === String(userEmail).toLowerCase())
+    );
+    if (!user) {
+        alert('User not found.');
+        return;
+    }
+    _isPreAssignMode = false;
+    _currentEditingUser = user;
+
+    const preFields = document.getElementById('uom-preassign-fields');
+    if (preFields) preFields.style.display = 'none';
+
+    document.getElementById('uom-user-desc').textContent = `User: ${user.name} (${user.email || user.id})`;
+
+    const clearBtn = document.getElementById('uom-clear-override-btn');
+    if (clearBtn) {
+        clearBtn.style.display = user.has_override ? 'inline-block' : 'none';
+    }
+
+    const assignedIds = new Set((user.franchises || []).map(f => String(f.id)));
+    _populateOverrideModalCheckboxes(assignedIds);
 
     const modal = document.getElementById('user-override-modal');
     if (modal) modal.style.display = 'flex';
@@ -1852,6 +1897,9 @@ function openUserOverrideModal(userId, userEmail) {
 function closeUserOverrideModal() {
     const modal = document.getElementById('user-override-modal');
     if (modal) modal.style.display = 'none';
+    const preFields = document.getElementById('uom-preassign-fields');
+    if (preFields) preFields.style.display = 'none';
+    _isPreAssignMode = false;
     _currentEditingUser = null;
 }
 
@@ -1885,8 +1933,28 @@ async function submitUserOverride(isClear = false) {
     const saveBtn = document.getElementById('uom-save-btn');
     const clearBtn = document.getElementById('uom-clear-override-btn');
 
+    let targetUserId = _currentEditingUser.id || '';
+    let targetEmail = (_currentEditingUser.email || '').trim().toLowerCase();
+    let targetName = (_currentEditingUser.name || '').trim();
+
+    if (_isPreAssignMode && !isClear) {
+        targetEmail = (document.getElementById('uom-preassign-email')?.value || '').trim().toLowerCase();
+        targetName = (document.getElementById('uom-preassign-name')?.value || '').trim() || targetEmail;
+        if (!targetEmail || !targetEmail.includes('@') || !targetEmail.includes('.')) {
+            alert('Please enter a valid user email address.');
+            return;
+        }
+        const existingMatch = _rawUserFranchiseData.find(x => String(x.email || '').toLowerCase() === targetEmail);
+        if (existingMatch) {
+            targetUserId = existingMatch.id || '';
+            if (!document.getElementById('uom-preassign-name')?.value.trim()) {
+                targetName = existingMatch.name || targetEmail;
+            }
+        }
+    }
+
     if (isClear) {
-        if (!confirm(`Revert "${_currentEditingUser.name}" to automatic franchise detection from Zoho CRM?`)) {
+        if (!confirm(`Revert "${targetName || targetEmail}" to automatic franchise detection from Zoho CRM?`)) {
             return;
         }
     }
@@ -1897,7 +1965,7 @@ async function submitUserOverride(isClear = false) {
             selectedIds.push(cb.value);
         });
         if (selectedIds.length === 0) {
-            if (!confirm(`Warning: No franchises selected for "${_currentEditingUser.name}". This will prevent the user from seeing ANY records on the map. Proceed?`)) {
+            if (!confirm(`Warning: No franchises selected for "${targetName || targetEmail}". This will prevent the user from seeing ANY records on the map. Proceed?`)) {
                 return;
             }
         }
@@ -1911,8 +1979,9 @@ async function submitUserOverride(isClear = false) {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
-                user_id: _currentEditingUser.id,
-                email: _currentEditingUser.email,
+                user_id: targetUserId,
+                email: targetEmail,
+                user_name: targetName,
                 franchise_ids: selectedIds,
                 clear_override: isClear
             })
@@ -1929,15 +1998,36 @@ async function submitUserOverride(isClear = false) {
             throw new Error(data.error || 'Failed to update user override');
         }
 
-        // Update in-memory cache
+        // Update or insert into in-memory cache
         const u = _rawUserFranchiseData.find(x => 
-            (_currentEditingUser.id && String(x.id) === String(_currentEditingUser.id)) ||
-            (_currentEditingUser.email && String(x.email || '').toLowerCase() === String(_currentEditingUser.email).toLowerCase())
+            (targetUserId && String(x.id) === String(targetUserId)) ||
+            (targetEmail && String(x.email || '').toLowerCase() === targetEmail)
         );
         if (u) {
             u.franchises = data.franchises || [];
             u.has_override = Boolean(data.has_override);
             u.override_meta = data.override_meta || null;
+            if (isClear && u.profile === 'Pre-Assigned' && (!u.franchises || u.franchises.length === 0)) {
+                _rawUserFranchiseData = _rawUserFranchiseData.filter(x => x !== u);
+            }
+        } else if (!isClear && targetEmail) {
+            _rawUserFranchiseData.push({
+                id: targetUserId || targetEmail,
+                name: targetName || targetEmail,
+                email: targetEmail,
+                status: 'active',
+                confirm: true,
+                role: 'Pre-Assigned',
+                profile: 'Pre-Assigned',
+                user_type: '',
+                is_admin: false,
+                is_head_office: targetEmail.endsWith('@pirtekusa.com'),
+                has_override: true,
+                override_meta: data.override_meta || null,
+                franchises: data.franchises || [],
+                debug_trace: ['Manual administrator override active']
+            });
+            _rawUserFranchiseData.sort((a, b) => (a.name || '').toLowerCase().localeCompare((b.name || '').toLowerCase()));
         }
 
         renderUserFranchiseAccessTable(_rawUserFranchiseData);

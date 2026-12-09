@@ -319,9 +319,18 @@ def check_token_refresh():
                     user = user_info['users'][0]
                     session['user_id'] = user['id']
                     session['user_name'] = user.get('full_name', user.get('last_name', 'Zoho User'))
+                    u_em = (user.get('email') or (user['id'] if '@' in str(user['id']) else '')).lower().strip()
+                    if u_em:
+                        session['user_email'] = u_em
                     profile = user.get('profile', {})
-                    profile_name = profile.get('name', '')
+                    profile_name = profile.get('name', '') if isinstance(profile, dict) else str(profile)
                     session['is_admin'] = (profile_name.lower() in ['administrator', 'admin'])
+                    if not session['is_admin'] and '@' in str(session.get('user_id', '')):
+                        resolved_u = _resolve_crm_user_by_email(session['user_id'], allow_network=False)
+                        if resolved_u and resolved_u.get('id'):
+                            session['user_id'] = resolved_u['id']
+                            if resolved_u.get('name'):
+                                session['user_name'] = resolved_u['name']
                     log_debug(f"LOGIN INFO: Name={session['user_name']}, Profile={profile_name}, IsAdmin={session['is_admin']}, ID={session['user_id']}")
             except Exception as e:
                 log_debug(f"DEBUG: Failed to fetch user info: {str(e)}")
@@ -839,30 +848,28 @@ def callback():
                         # Cache module URL map asynchronously
                         threading.Thread(target=_cache_module_url_map, args=(session['access_token'],), daemon=True).start()
                     
-                    # If user logged in via email fallback, resolve their numeric CRM user ID
+                    # If user logged in via email fallback (e.g. Zoho Team Users), resolve their numeric CRM user ID
                     if not session.get('is_admin') and '@' in str(session.get('user_id', '')):
                         try:
                             admin_token = _get_admin_access_token()
-                            if admin_token:
-                                user_email = session['user_id']
-                                mappings_raw = database.get_global_setting('user_territory_mappings', '')
-                                mappings = {}
-                                if mappings_raw:
-                                    try:
-                                        mappings = json.loads(mappings_raw)
-                                    except Exception:
-                                        pass
-                                
-                                user_key = user_email.lower().strip()
-                                if user_key not in mappings:
-                                    log_debug(f"User {user_key} not in cache, dispatching background refresh...")
-                                    threading.Thread(target=_refresh_user_mappings, args=(admin_token,), daemon=True).start()
-                                else:
-                                    user_detail = mappings.get(user_key)
-                                    if user_detail:
-                                        session['user_id'] = user_detail['id']
-                                        session['user_email'] = user_email
-                                        log_debug(f"Resolved team user email {user_email} -> CRM ID {user_detail['id']}")
+                            user_email = str(session['user_id']).lower().strip()
+                            resolved_u = _resolve_crm_user_by_email(user_email, admin_token=admin_token, allow_network=True)
+                            if resolved_u and resolved_u.get('id'):
+                                session['user_id'] = resolved_u['id']
+                                session['user_email'] = user_email
+                                if resolved_u.get('name'):
+                                    session['user_name'] = resolved_u['name']
+                                database.record_app_user(
+                                    user_id=resolved_u['id'],
+                                    email=user_email,
+                                    name=session['user_name'],
+                                    role=resolved_u.get('role') or 'Standard',
+                                    profile=resolved_u.get('profile') or 'Team User'
+                                )
+                                log_debug(f"Resolved team user email {user_email} -> CRM ID {resolved_u['id']} ({session['user_name']})")
+                            elif admin_token:
+                                log_debug(f"User {user_email} not yet in CRM caches, dispatching background territory refresh...")
+                                threading.Thread(target=_refresh_user_mappings, args=(admin_token,), daemon=True).start()
                         except Exception as e:
                             log_debug(f"Could not resolve team user CRM ID: {e}")
 
@@ -1459,36 +1466,73 @@ def _is_null_string(val):
 
 _refresh_mappings_lock = threading.Lock()
 _is_refreshing_mappings = False
+_refresh_mappings_done_event = threading.Event()
+_refresh_mappings_done_event.set()
 
 def _refresh_user_mappings(admin_token):
-    """Fetch all territories and their users concurrently, building a mapping of email -> user details."""
+    """Fetch ALL pages of territories and their users concurrently, building a mapping of email -> user details.
+    Crucial: Zoho CRM /users endpoints do NOT return Team User licenses; traversing ALL territory pages
+    (360+ territories across multiple pages) is the authoritative way to discover active Team Users.
+    """
     global _is_refreshing_mappings
     if not admin_token:
         return None
+    wait_for_inflight = False
     with _refresh_mappings_lock:
         if _is_refreshing_mappings:
-            log_debug("[user_mappings] Refresh already in progress, skipping duplicate call.")
-            return None
-        _is_refreshing_mappings = True
+            wait_for_inflight = True
+        else:
+            _is_refreshing_mappings = True
+            _refresh_mappings_done_event.clear()
+
+    if wait_for_inflight:
+        log_debug("[user_mappings] Refresh already in progress; waiting for in-flight refresh to finish...")
+        _refresh_mappings_done_event.wait(timeout=30)
+        raw_existing = database.get_global_setting('user_territory_mappings', '')
+        if raw_existing:
+            try:
+                return json.loads(raw_existing)
+            except Exception:
+                pass
+        return None
 
     try:
         from concurrent.futures import ThreadPoolExecutor, as_completed
         t_url = f"{zoho_api.ZOHO_API_URL}/crm/v3/settings/territories"
         headers = {'Authorization': f'Zoho-oauthtoken {admin_token}'}
-        r = requests.get(t_url, headers=headers, timeout=10)
-        if not r.ok:
-            log_debug(f"[user_mappings] Failed to fetch territories: {r.status_code} - {r.text}")
-            return None
-        
-        if r.status_code == 204 or not r.text.strip():
-            log_debug("[user_mappings] No territories found (204 or empty response)")
-            return {}
 
-        try:
-            territories = r.json().get('territories', [])
-        except Exception as je:
-            log_debug(f"[user_mappings] Error parsing territories JSON: {je}")
-            return None
+        # Paginate across ALL territory pages (200 per page; org has 360+ territories)
+        territories = []
+        t_page = 1
+        while t_page <= 25:
+            r = requests.get(t_url, headers=headers, params={'page': t_page, 'per_page': 200}, timeout=12)
+            if not r.ok:
+                if t_page == 1:
+                    log_debug(f"[user_mappings] Failed to fetch territories page 1: {r.status_code} - {r.text}")
+                    return None
+                log_debug(f"[user_mappings] Territory pagination stopped at page {t_page}: HTTP {r.status_code}")
+                break
+            if r.status_code == 204 or not r.text.strip():
+                break
+            try:
+                res_json = r.json()
+            except Exception as je:
+                if t_page == 1:
+                    log_debug(f"[user_mappings] Error parsing territories JSON: {je}")
+                    return None
+                break
+            page_territories = res_json.get('territories', [])
+            if not page_territories:
+                break
+            territories.extend(page_territories)
+            info = res_json.get('info', {}) or {}
+            if not info.get('more_records', False) and len(page_territories) < 200:
+                break
+            t_page += 1
+
+        if not territories:
+            log_debug("[user_mappings] No territories found.")
+            return {}
 
         def _fetch_territory_users(t):
             t_name = t.get('name')
@@ -1496,16 +1540,27 @@ def _refresh_user_mappings(admin_token):
             if not t_name or not t_id:
                 return []
             u_url = f"{zoho_api.ZOHO_API_URL}/crm/v3/settings/territories/{t_id}/users"
-            try:
-                u_resp = requests.get(u_url, headers=headers, timeout=8)
-                if u_resp.ok and u_resp.status_code != 204 and u_resp.text.strip():
-                    return [(t_name, u) for u in u_resp.json().get('users', [])]
-            except Exception:
-                pass
-            return []
+            collected = []
+            u_page = 1
+            while u_page <= 10:
+                try:
+                    u_resp = requests.get(u_url, headers=headers, params={'page': u_page, 'per_page': 200}, timeout=10)
+                    if u_resp.ok and u_resp.status_code != 204 and u_resp.text.strip():
+                        u_json = u_resp.json()
+                        p_users = u_json.get('users', [])
+                        collected.extend((t_name, u) for u in p_users)
+                        u_info = u_json.get('info', {}) or {}
+                        if not u_info.get('more_records', False) and len(p_users) < 200:
+                            break
+                        u_page += 1
+                    else:
+                        break
+                except Exception:
+                    break
+            return collected
 
         email_lookup = {}
-        with ThreadPoolExecutor(max_workers=8) as executor:
+        with ThreadPoolExecutor(max_workers=12) as executor:
             futures = [executor.submit(_fetch_territory_users, t) for t in territories]
             for fut in as_completed(futures):
                 try:
@@ -1516,20 +1571,43 @@ def _refresh_user_mappings(admin_token):
                             continue
                         if email and '@' in email and '.' in email:
                             if email not in email_lookup:
+                                role_obj = u.get('role')
+                                role_name = role_obj.get('name', '') if isinstance(role_obj, dict) else str(role_obj or '')
+                                prof_obj = u.get('profile')
+                                prof_name = prof_obj.get('name', '') if isinstance(prof_obj, dict) else str(prof_obj or '')
+                                cat = str(u.get('category') or u.get('type__s') or u.get('type') or '').strip()
+                                is_team_cat = (cat.lower() == 'team_user' or cat == 'Team User' or prof_name.lower() == 'team user')
+                                full_nm = (
+                                    u.get('full_name')
+                                    or f"{u.get('first_name') or ''} {u.get('last_name') or ''}".strip()
+                                    or u.get('name')
+                                    or email
+                                ).strip()
+                                fr_raw = u.get('Franchise') or u.get('franchise') or u.get('Primary_Location') or ''
+                                if isinstance(fr_raw, dict):
+                                    fr_raw = fr_raw.get('name') or fr_raw.get('Name') or ''
                                 email_lookup[email] = {
-                                    'id': str(u.get('id', '')),
-                                    'name': u.get('full_name', ''),
-                                    'franchise': u.get('Franchise', ''),
+                                    'id': str(u.get('id', '')).strip(),
+                                    'name': full_nm,
+                                    'email': email,
+                                    'franchise': str(fr_raw or '').strip(),
+                                    'role': role_name.strip(),
+                                    'profile': prof_name.strip(),
+                                    'category': cat,
+                                    'user_type': 'Team User' if is_team_cat else ('Regular User' if cat.lower() == 'regular_user' else cat),
+                                    'confirm': u.get('confirm'),
+                                    'status': 'active',
                                     'territories': []
                                 }
                             if t_name not in email_lookup[email]['territories']:
                                 email_lookup[email]['territories'].append(t_name)
                 except Exception:
                     pass
-        
-        # Save to database
+
+        # Save to database with freshness timestamp
         database.set_global_setting('user_territory_mappings', json.dumps(email_lookup))
-        log_debug(f"[user_mappings] Rebuilt user mapping cache. Found {len(email_lookup)} users in territories.")
+        database.set_global_setting('user_territory_mappings_time', str(time.time()))
+        log_debug(f"[user_mappings] Rebuilt user mapping cache across {len(territories)} territories ({t_page} page(s)). Found {len(email_lookup)} active users.")
         return email_lookup
     except Exception as e:
         import traceback
@@ -1538,32 +1616,54 @@ def _refresh_user_mappings(admin_token):
     finally:
         with _refresh_mappings_lock:
             _is_refreshing_mappings = False
+            _refresh_mappings_done_event.set()
 
 
 def _extract_user_ids_from_field(val):
-    """Extract list of user ID strings from a Zoho user lookup or multi-lookup field."""
+    """Extract list of user ID strings from a Zoho user lookup or multiuserlookup field.
+    Handles both flat user dicts ({'id': '<user_id>', 'name': '...'}) and Zoho junction
+    items ({'id': '<junction_row_id>', 'Franchise_Standard_Users': {'id': '<user_id>', 'name': '...'}}).
+    """
     if not val:
         return []
     uids = []
     if isinstance(val, dict):
-        uid = str(val.get('id', '')).strip()
+        nested = val.get('Franchise_Standard_Users')
+        if isinstance(nested, dict) and nested.get('id'):
+            uid = str(nested.get('id', '')).strip()
+        else:
+            uid = str(val.get('id', '')).strip()
         if uid:
             uids.append(uid)
     elif isinstance(val, list):
         for item in val:
             if isinstance(item, dict):
-                uid = str(item.get('id', '')).strip()
-                if uid:
+                nested = item.get('Franchise_Standard_Users')
+                if isinstance(nested, dict) and nested.get('id'):
+                    uid = str(nested.get('id', '')).strip()
+                else:
+                    # Check if any value in the junction dict is a nested user dict with 'id'
+                    nested_uid = ''
+                    for k, v in item.items():
+                        if k != 'id' and isinstance(v, dict) and v.get('id'):
+                            nested_uid = str(v.get('id', '')).strip()
+                            break
+                    uid = nested_uid or str(item.get('id', '')).strip()
+                if uid and uid not in uids:
                     uids.append(uid)
             elif item:
-                uids.append(str(item).strip())
+                s = str(item).strip()
+                if s and s not in uids:
+                    uids.append(s)
     elif isinstance(val, str) and val.strip():
         uids.append(val.strip())
     return uids
 
 
 def _get_all_franchises(admin_token, force_refresh=False):
-    """Fetch all Franchises from CRM custom module to resolve names to IDs.
+    """Fetch all Franchises from CRM custom module to resolve names to IDs,
+    and enrich Franchise_Standard_Users from the Franchises_X_Users junction module
+    (since Zoho's REST v3 list endpoint omits multiuserlookup values).
     Uses 1-hour TTL cache and paginates through all pages in Zoho CRM."""
     now_ts = time.time()
     if not force_refresh:
@@ -1572,19 +1672,21 @@ def _get_all_franchises(admin_token, force_refresh=False):
             cached_age = now_ts - float(cached_time_str)
         except Exception:
             cached_age = 999999
-            
-        # Return cache if less than 1 hour old (3600 seconds)
+
+        # Return cache if less than 1 hour old AND already enriched with Franchises_X_Users
         if cached_age < 3600:
             raw_cached = database.get_global_setting('cached_all_franchises', '')
             if raw_cached:
                 try:
                     cached_data = json.loads(raw_cached)
                     if isinstance(cached_data, list) and cached_data:
-                        for f in cached_data:
-                            fname = (f.get('Name') or f.get('name') or '').strip()
-                            f['name'] = fname
-                            f['Name'] = fname
-                        return cached_data
+                        is_enriched = any(isinstance(f, dict) and f.get('_fx_enriched') for f in cached_data)
+                        if is_enriched or not admin_token:
+                            for f in cached_data:
+                                fname = (f.get('Name') or f.get('name') or '').strip()
+                                f['name'] = fname
+                                f['Name'] = fname
+                            return cached_data
                 except Exception:
                     pass
 
@@ -1622,6 +1724,45 @@ def _get_all_franchises(admin_token, force_refresh=False):
                     break
 
             if all_records:
+                # Enrich Franchise_Standard_Users via REST v3 linking module Franchises_X_Users
+                fx_by_franchise = {}
+                try:
+                    fx_page = 1
+                    while fx_page <= 15:
+                        fx_resp = requests.get(
+                            f'{zoho_api.ZOHO_API_URL}/crm/v3/Franchises_X_Users',
+                            headers=headers,
+                            params={
+                                'fields': 'id,userlookup221_1,Franchise_Standard_Users',
+                                'per_page': 200,
+                                'page': fx_page
+                            },
+                            timeout=12
+                        )
+                        if not fx_resp.ok or fx_resp.status_code == 204 or not fx_resp.content:
+                            break
+                        fx_json = fx_resp.json()
+                        fx_rows = fx_json.get('data', [])
+                        if not fx_rows:
+                            break
+                        for fx_row in fx_rows:
+                            fr_ref = fx_row.get('userlookup221_1')
+                            u_ref = fx_row.get('Franchise_Standard_Users')
+                            if isinstance(fr_ref, dict) and isinstance(u_ref, dict):
+                                fr_id = str(fr_ref.get('id') or '').strip()
+                                u_id = str(u_ref.get('id') or '').strip()
+                                u_nm = str(u_ref.get('name') or '').strip()
+                                if fr_id and u_id:
+                                    bucket = fx_by_franchise.setdefault(fr_id, [])
+                                    if not any(x['id'] == u_id for x in bucket):
+                                        bucket.append({'id': u_id, 'name': u_nm})
+                        fx_info = fx_json.get('info', {}) or {}
+                        if not fx_info.get('more_records', False) and len(fx_rows) < 200:
+                            break
+                        fx_page += 1
+                except Exception as fx_err:
+                    log_debug(f"[franchises] Franchises_X_Users enrichment warning: {fx_err}")
+
                 for f in all_records:
                     fname = (f.get('Name') or f.get('name') or '').strip()
                     fid = str(f.get('id') or '').strip()
@@ -1631,10 +1772,13 @@ def _get_all_franchises(admin_token, force_refresh=False):
                     f['id'] = fid
                     f['pirtek_id'] = fpirtek
                     f['Pirtek_Franchise_ID'] = fpirtek
+                    if fid in fx_by_franchise:
+                        f['Franchise_Standard_Users'] = fx_by_franchise[fid]
+                    f['_fx_enriched'] = True
                 try:
                     database.set_global_setting('cached_all_franchises', json.dumps(all_records))
                     database.set_global_setting('cached_all_franchises_time', str(now_ts))
-                    log_debug(f"[franchises] Successfully fetched and cached {len(all_records)} franchises from CRM.")
+                    log_debug(f"[franchises] Successfully fetched and cached {len(all_records)} franchises (with {sum(len(v) for v in fx_by_franchise.values())} user links).")
                 except Exception as cache_err:
                     log_debug(f"[franchises] Cache write failed: {cache_err}")
                 return all_records
@@ -1660,6 +1804,133 @@ def _get_all_franchises(admin_token, force_refresh=False):
         except Exception:
             pass
     return []
+
+
+_TERRITORY_STOP_WORDS = {
+    'pirtek', 'north', 'south', 'east', 'west', 'central', 'area', 'region',
+    'territory', 'city', 'center', 'service', 'the', 'and', 'for', 'inc', 'llc',
+    'mobile', 'van', 'sales', 'tech', 'shop', 'hose', 'truck', 'fleet', 'general',
+    'standard', 'commercial', 'industrial', 'tier', 'level', 'county', 'state',
+    'us', 'usa', 'ia', 'il', 'ne', 'mo', 'ks', 'mn', 'wi', 'sd'
+}
+_TERRITORY_STOP_WORDS_RE = re.compile(
+    r'\b(?:' + '|'.join(re.escape(w) for w in sorted(_TERRITORY_STOP_WORDS, key=len, reverse=True)) + r')\b',
+    re.IGNORECASE
+)
+_GENERIC_ROLE_PROFILE_NAMES = {
+    'standard', 'administrator', 'admin', 'unknown', 'team user', 'team_user',
+    'regular user', 'regular_user', 'support user', 'franchisee owner',
+    'franchisee admin', 'franchisee tsr', 'franchisee shop tech', 'franchisee msst'
+}
+
+
+def _clean_territory_name(raw_name):
+    """Strip punctuation and whole-word stop words without mangling substrings inside city names."""
+    norm = re.sub(r'[_\-]+', ' ', str(raw_name or '').strip().lower())
+    tokens = [tok for tok in norm.split() if len(tok) > 2 and tok not in _TERRITORY_STOP_WORDS]
+    cleaned = re.sub(r'\s+', ' ', _TERRITORY_STOP_WORDS_RE.sub(' ', norm)).strip()
+    return cleaned, tokens
+
+
+def _resolve_crm_user_by_email(email_or_id, admin_token=None, allow_network=False):
+    """Resolve a user email (or ID) to their CRM record details across both cached_crm_users
+    (Regular Users) and user_territory_mappings (Team Users + Territory-assigned users).
+    """
+    target = str(email_or_id or '').strip().lower()
+    if not target:
+        return None
+
+    # 1. Check cached_crm_users (Regular Users)
+    raw_crm = database.get_global_setting('cached_crm_users', '')
+    if raw_crm:
+        try:
+            for cu in json.loads(raw_crm):
+                cid = str(cu.get('id') or '').strip()
+                cem = str(cu.get('email') or '').strip().lower()
+                if target == cem or target == cid.lower():
+                    prof = cu.get('profile', {})
+                    role = cu.get('role', {})
+                    return {
+                        'id': cid,
+                        'email': cem,
+                        'name': (cu.get('full_name') or cu.get('name') or cem).strip(),
+                        'role': role.get('name', '') if isinstance(role, dict) else str(role or ''),
+                        'profile': prof.get('name', '') if isinstance(prof, dict) else str(prof or ''),
+                        'franchise': cu.get('Franchise') or cu.get('franchise') or ''
+                    }
+        except Exception:
+            pass
+
+    # 2. Check user_territory_mappings (Team Users & Territory-assigned users)
+    def _lookup_in_mappings(mappings_dict):
+        if not isinstance(mappings_dict, dict):
+            return None
+        det = mappings_dict.get(target)
+        if not det:
+            for em_k, d_val in mappings_dict.items():
+                if str(d_val.get('id') or '').strip().lower() == target or em_k.lower() == target:
+                    det = d_val
+                    target_em = em_k.lower()
+                    break
+            else:
+                target_em = target
+        else:
+            target_em = target
+        if det and det.get('id'):
+            return {
+                'id': str(det.get('id')).strip(),
+                'email': (det.get('email') or target_em).strip().lower(),
+                'name': (det.get('name') or target_em).strip(),
+                'role': det.get('role') or 'Standard',
+                'profile': det.get('profile') or 'Team User',
+                'franchise': det.get('franchise') or ''
+            }
+        return None
+
+    raw_map = database.get_global_setting('user_territory_mappings', '')
+    mappings = {}
+    if raw_map:
+        try:
+            mappings = json.loads(raw_map)
+        except Exception:
+            mappings = {}
+    hit = _lookup_in_mappings(mappings)
+    if hit:
+        return hit
+
+    # 3. Optional live refresh when cache has never been paginated (mappings_time == 0) or is stale
+    if allow_network and admin_token:
+        mappings_time = float(database.get_global_setting('user_territory_mappings_time', '0') or 0)
+        if not mappings or mappings_time == 0 or (time.time() - mappings_time > 300):
+            fresh_mappings = _refresh_user_mappings(admin_token)
+            hit = _lookup_in_mappings(fresh_mappings)
+            if hit:
+                return hit
+
+        users_time = float(database.get_global_setting('cached_crm_users_time', '0') or 0)
+        if time.time() - users_time > 300:
+            fetched_users, _ = _fetch_all_crm_users(admin_token)
+            if fetched_users:
+                try:
+                    database.set_global_setting('cached_crm_users', json.dumps(fetched_users))
+                    database.set_global_setting('cached_crm_users_time', str(time.time()))
+                except Exception:
+                    pass
+                for cu in fetched_users:
+                    cid = str(cu.get('id') or '').strip()
+                    cem = str(cu.get('email') or '').strip().lower()
+                    if target == cem or target == cid.lower():
+                        prof = cu.get('profile', {})
+                        role = cu.get('role', {})
+                        return {
+                            'id': cid,
+                            'email': cem,
+                            'name': (cu.get('full_name') or cu.get('name') or cem).strip(),
+                            'role': role.get('name', '') if isinstance(role, dict) else str(role or ''),
+                            'profile': prof.get('name', '') if isinstance(prof, dict) else str(prof or ''),
+                            'franchise': cu.get('Franchise') or cu.get('franchise') or ''
+                        }
+    return None
 
 
 def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
@@ -1774,6 +2045,7 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
 
     # Load or rebuild the territory-to-user mappings cache
     mappings_raw = database.get_global_setting('user_territory_mappings', '')
+    mappings_time = float(database.get_global_setting('user_territory_mappings_time', '0') or 0)
     mappings = {}
     if mappings_raw:
         try:
@@ -1785,48 +2057,55 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
     user_key = user_email if user_email else None
     if not user_key and resolved_id:
         for em, udet in mappings.items():
-            if udet.get('id') == resolved_id:
+            if str(udet.get('id', '')) == str(resolved_id):
                 user_key = em
                 break
 
-    if force_refresh:
-        debug_log.append("Rebuilding territory-to-user mappings cache on-demand...")
+    bg_refresh_dispatched = False
+    if force_refresh or (admin_token and (not mappings or mappings_time == 0)):
+        debug_log.append("Rebuilding territory-to-user mappings cache across all territory pages...")
         new_mappings = _refresh_user_mappings(admin_token)
         if new_mappings:
             mappings = new_mappings
+            user_key = user_email if user_email else None
             if not user_key and resolved_id:
                 for em, udet in mappings.items():
-                    if udet.get('id') == resolved_id:
+                    if str(udet.get('id', '')) == str(resolved_id):
                         user_key = em
                         break
-            elif user_email:
-                user_key = user_email
     elif (not user_key or user_key not in mappings) and admin_token:
-        # User not yet in territory mappings: dispatch background refresh without blocking web request
-        threading.Thread(target=_refresh_user_mappings, args=(admin_token,), daemon=True).start()
+        # User not yet in territory mappings: dispatch background refresh if cache is >5m old
+        if time.time() - mappings_time > 300:
+            threading.Thread(target=_refresh_user_mappings, args=(admin_token,), daemon=True).start()
+            bg_refresh_dispatched = True
 
     # Now look up user details in the mappings cache
     user_detail = mappings.get(user_key) if user_key else None
     user_franchise_name = None
     user_territories = []
     if user_detail:
-        resolved_id = user_detail.get('id')
+        resolved_id = user_detail.get('id') or resolved_id
         user_franchise_name = user_detail.get('franchise')
+        if isinstance(user_franchise_name, dict):
+            user_franchise_name = user_franchise_name.get('name') or user_franchise_name.get('Name') or ''
         user_territories = user_detail.get('territories', [])
         debug_log.append(f"Found user mapping: Email={user_key}, CRM_ID={resolved_id}, Franchise_Field='{user_franchise_name}', Territories={user_territories}")
-        
+
         if user_franchise_name:
-            # Query all custom franchises to find a match by Name
+            u_fn_norm = str(user_franchise_name).strip().lower()
+            u_fn_clean = u_fn_norm.replace('pirtek', '').strip()
             franchises = _get_all_franchises(admin_token)
             for f in franchises:
-                f_name = f.get('Name')
-                f_id = str(f.get('id'))
-                f_pirtek = f.get('Pirtek_Franchise_ID')
-                if f_name and f_name.strip().lower() == user_franchise_name.strip().lower():
+                f_name = f.get('Name') or f.get('name') or ''
+                f_id = str(f.get('id', ''))
+                f_pirtek = f.get('Pirtek_Franchise_ID') or ''
+                f_norm = f_name.strip().lower()
+                f_clean = f_norm.replace('pirtek', '').strip()
+                if f_name and (f_norm == u_fn_norm or (f_clean and f_clean == u_fn_clean)):
                     found[f_id] = {
                         'id': f_id,
                         'name': f_name,
-                        'pirtek_id': f_pirtek or ''
+                        'pirtek_id': f_pirtek
                     }
                     debug_log.append(f"Mapped user Franchise field '{user_franchise_name}' to record ID {f_id}")
                     break
@@ -1835,7 +2114,7 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
 
     # ── Strategy 1: In-memory lookup via Franchises module records
     # Check if the user is listed in any Franchise record's "Franchise_Standard_Users" or "Franchise_Admin_User" field.
-    franchises = _get_all_franchises(admin_token)
+    franchises = _get_all_franchises(admin_token, force_refresh=force_refresh)
     if resolved_id and franchises:
         for f in franchises:
             fid = str(f.get('id', ''))
@@ -1853,46 +2132,14 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
                     }
                     debug_log.append(f"Mapped user {resolved_id} to Franchise '{f_name}' ({fid}) via Franchise users field")
 
-    # Optional fallback COQL query ONLY if not found in all_franchises and force_refresh is True
-    if resolved_id and not found and force_refresh and admin_token:
-        for coql in [
-            f"SELECT id, Name, Pirtek_Franchise_ID FROM Franchises WHERE Franchise_Standard_Users = '{resolved_id}'",
-            f"SELECT id, Name, Pirtek_Franchise_ID FROM Franchises WHERE Franchise_Admin_User = '{resolved_id}'"
-        ]:
-            try:
-                result = zoho_api.coql_query(coql, admin_token)
-                recs = result.get('data', [])
-                for rec in recs:
-                    fid = str(rec.get('id', ''))
-                    if fid and fid not in found:
-                        found[fid] = {
-                            'id': fid,
-                            'name': rec.get('Name', ''),
-                            'pirtek_id': rec.get('Pirtek_Franchise_ID', '') or ''
-                        }
-            except Exception as e:
-                debug_log.append(f'COQL error: {e}')
-
     # ── Strategy 2: Territory-based matching
     # Match territory name to franchise name ONLY if no explicit franchise was found!
     if not found and user_detail and user_territories:
         if not franchises:
             franchises = _get_all_franchises(admin_token)
-        STOP_WORDS = {
-            'pirtek', 'north', 'south', 'east', 'west', 'central', 'area', 'region',
-            'territory', 'city', 'center', 'service', 'the', 'and', 'for', 'inc', 'llc',
-            'mobile', 'van', 'sales', 'tech', 'shop', 'hose', 'truck', 'fleet', 'general',
-            'standard', 'commercial', 'industrial', 'tier', 'level', 'county', 'state',
-            'us', 'usa', 'ia', 'il', 'ne', 'mo', 'ks', 'mn', 'wi', 'sd'
-        }
         for tname in user_territories:
             matched = False
-            t_lower = tname.strip().lower()
-            tokens = [tok for tok in t_lower.replace('_', ' ').split() if len(tok) > 2 and tok not in STOP_WORDS]
-            t_clean = t_lower.replace('pirtek', '').replace('_', ' ').strip()
-            for sw in STOP_WORDS:
-                t_clean = t_clean.replace(sw, '').strip()
-
+            t_clean, tokens = _clean_territory_name(tname)
             if not t_clean or len(t_clean) < 3:
                 continue
 
@@ -1900,13 +2147,15 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
                 f_name = (f.get('Name') or f.get('name', '')).strip().lower()
                 f_id = str(f.get('id'))
                 f_pirtek = f.get('Pirtek_Franchise_ID') or ''
-                f_name_clean = f_name.replace('pirtek', '').strip()
+                f_name_clean = re.sub(r'[_\-]+', ' ', f_name).replace('pirtek', '').strip()
 
-                # Check for direct containment or matching all distinctive tokens
-                direct_match = bool(f_name_clean) and len(f_name_clean) >= 3 and (f_name_clean in t_clean or (len(t_clean) >= 5 and t_clean in f_name_clean))
+                exact_clean = bool(f_name_clean) and (t_clean == f_name_clean)
+                direct_match = bool(f_name_clean) and len(f_name_clean) >= 3 and (
+                    f_name_clean in t_clean or (len(t_clean) >= 5 and t_clean in f_name_clean)
+                )
                 token_match = bool(tokens) and len(tokens) >= 2 and all(tok in f_name for tok in tokens)
 
-                if direct_match or token_match:
+                if exact_clean or direct_match or token_match:
                     found[f_id] = {
                         'id': f_id,
                         'name': f.get('Name') or f.get('name', ''),
@@ -1928,21 +2177,25 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
             franchises = _get_all_franchises(admin_token)
         if franchises:
             candidate_hints = []
-            if user_email:
-                # domain hint, e.g. awilliams@pirtekpittcounty.com -> pittcounty
-                dom = user_email.split('@')[-1].split('.')[0].replace('pirtek', '').strip()
-                if dom: candidate_hints.append(dom)
+            # Prioritize explicit Franchise / Role fields from territory mappings first
+            if user_detail:
+                if user_detail.get('franchise'):
+                    candidate_hints.append(str(user_detail['franchise']))
+                if user_detail.get('role'):
+                    candidate_hints.append(str(user_detail['role']))
+                if user_detail.get('profile'):
+                    candidate_hints.append(str(user_detail['profile']))
 
-            # Check cached_crm_users for profile and role names
+            # Check cached_crm_users for Franchise, role, department, city, alias, profile
             if raw_crm_active:
                 try:
                     for cu in json.loads(raw_crm_active):
                         c_id = str(cu.get('id', '')).strip().lower()
                         c_em = str(cu.get('email', '')).strip().lower()
                         if (resolved_id and c_id == str(resolved_id).lower()) or (user_email and c_em == user_email.lower()):
-                            prof = cu.get('profile', {})
-                            pname = prof.get('name') if isinstance(prof, dict) else str(prof)
-                            if pname: candidate_hints.append(pname)
+                            u_fr = cu.get('Franchise') or cu.get('franchise')
+                            if u_fr:
+                                candidate_hints.append(u_fr.get('name', '') if isinstance(u_fr, dict) else str(u_fr))
                             rname = cu.get('role', {})
                             rname = rname.get('name') if isinstance(rname, dict) else str(rname)
                             if rname: candidate_hints.append(rname)
@@ -1952,8 +2205,9 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
                             if city: candidate_hints.append(str(city))
                             alias = cu.get('alias')
                             if alias: candidate_hints.append(str(alias))
-                            u_fr = cu.get('Franchise') or cu.get('franchise')
-                            if u_fr: candidate_hints.append(str(u_fr))
+                            prof = cu.get('profile', {})
+                            pname = prof.get('name') if isinstance(prof, dict) else str(prof)
+                            if pname: candidate_hints.append(pname)
                             break
                 except Exception:
                     pass
@@ -1964,19 +2218,24 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
                 u_row = database.exec_query(conn_u, "SELECT email, role, profile FROM app_users WHERE id = ? OR LOWER(email) = ?", (str(user_id), str(user_id).lower()), fetchone=True)
                 conn_u.close()
                 if u_row:
-                    if u_row.get('profile'): candidate_hints.append(u_row['profile'])
                     if u_row.get('role'): candidate_hints.append(u_row['role'])
+                    if u_row.get('profile'): candidate_hints.append(u_row['profile'])
                     if u_row.get('email') and not user_email:
-                        e_dom = u_row['email'].split('@')[-1].split('.')[0].replace('pirtek', '').strip()
-                        if e_dom: candidate_hints.append(e_dom)
+                        user_email = str(u_row['email']).strip().lower()
             except Exception:
                 pass
 
+            if user_email:
+                # domain hint, e.g. awilliams@pirtekpittcounty.com -> pittcounty
+                dom = user_email.split('@')[-1].split('.')[0].replace('pirtek', '').strip()
+                if dom:
+                    candidate_hints.append(dom)
+
             for hint in candidate_hints:
-                if not hint or hint.lower() in ('standard', 'administrator', 'admin', 'unknown'):
+                if not hint or str(hint).strip().lower() in _GENERIC_ROLE_PROFILE_NAMES:
                     continue
-                h_clean = hint.lower().replace('pirtek', '').replace('_', ' ').replace('-', ' ').strip()
-                if len(h_clean) < 3:
+                h_clean = str(hint).lower().replace('pirtek', '').replace('_', ' ').replace('-', ' ').strip()
+                if len(h_clean) < 3 or h_clean in _GENERIC_ROLE_PROFILE_NAMES:
                     continue
                 for f in franchises:
                     f_name = (f.get('Name') or f.get('name', '')).strip()
@@ -1997,18 +2256,19 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
                 if found:
                     break
 
-    # Save to cache
+    # Save to cache (skip caching empty results when a background territory refresh is still in flight)
     results = {
         'ids':       [v['id']        for v in found.values()],
         'names':     [v['name']      for v in found.values()],
         'pirtek_ids':[v['pirtek_id'] for v in found.values()],
         'debug':     debug_log,
-        'ts':        time.time()
+        'ts':        0 if (not found and bg_refresh_dispatched) else time.time()
     }
 
-    database.set_global_setting(cache_key, json.dumps(results))
-    if user_email and resolved_id:
-        database.set_global_setting(f'franchise_ids_{resolved_id}', json.dumps(results))
+    if found or not bg_refresh_dispatched:
+        database.set_global_setting(cache_key, json.dumps(results))
+        if user_email and resolved_id:
+            database.set_global_setting(f'franchise_ids_{resolved_id}', json.dumps(results))
         
     log_debug(f"[franchise_ids] user {user_id} -> {len(results['ids'])} franchise(s): {results['names']}")
     return results
@@ -3596,11 +3856,19 @@ def do_nightly_sync(is_manual=False, module_filter=None, force_full=False):
         # Refresh token if needed before post-sync metadata refresh steps
         admin_token = _get_admin_access_token() or admin_token
 
-        # Rebuild user territory mappings cache nightly
+        # Rebuild user territory mappings and CRM users cache nightly
         try:
             _refresh_user_mappings(admin_token)
         except Exception as e:
             log_debug(f"[nightly] Error rebuilding user mappings: {e}")
+
+        try:
+            nightly_users, _ = _fetch_all_crm_users(admin_token)
+            if nightly_users:
+                database.set_global_setting('cached_crm_users', json.dumps(nightly_users))
+                database.set_global_setting('cached_crm_users_time', str(time.time()))
+        except Exception as e:
+            log_debug(f"[nightly] Error refreshing cached_crm_users: {e}")
 
         # Refresh module URL map cache nightly (keeps non-admin links working)
         try:
@@ -3910,41 +4178,30 @@ def get_map_data():
     user_id  = session.get('user_id')
     is_admin = session.get('is_admin', False)
 
-    # ── On-demand email → CRM ID resolution ─────────────────────────────────
+    # ── On-demand email → CRM ID resolution (checks both Regular Users & Team Users) ──
     if not is_admin and '@' in str(user_id):
-        _resolved_numeric = None
-        _raw_cached = database.get_global_setting('cached_crm_users', '')
-        if _raw_cached:
+        _resolve_tok = _get_admin_access_token()
+        resolved_u = _resolve_crm_user_by_email(user_id, admin_token=_resolve_tok, allow_network=True)
+        if resolved_u and resolved_u.get('id'):
+            _numeric_id = resolved_u['id']
+            _orig_email = str(user_id).strip().lower()
+            database.set_global_setting(f'franchise_ids_{user_id}', '')
+            session['user_id'] = _numeric_id
+            session['user_email'] = _orig_email
+            if resolved_u.get('name'):
+                session['user_name'] = resolved_u['name']
             try:
-                for _cu in json.loads(_raw_cached):
-                    if _cu.get('email', '').strip().lower() == str(user_id).strip().lower():
-                        _resolved_numeric = str(_cu.get('id', '')).strip()
-                        break
+                database.record_app_user(
+                    user_id=_numeric_id,
+                    email=_orig_email,
+                    name=session.get('user_name') or resolved_u.get('name'),
+                    role=resolved_u.get('role') or 'Standard',
+                    profile=resolved_u.get('profile') or 'Team User'
+                )
             except Exception:
                 pass
-
-        if _resolved_numeric:
-            database.set_global_setting(f'franchise_ids_{user_id}', '')
-            session['user_id'] = _resolved_numeric
-            session['user_email'] = user_id
-            user_id = _resolved_numeric
-            log_debug(f"[map] Resolved email → CRM ID {_resolved_numeric} via local cache.")
-        else:
-            _resolve_tok = _get_admin_access_token()
-            if _resolve_tok:
-                try:
-                    all_users, _ = _fetch_all_crm_users(_resolve_tok)
-                    for _u in all_users:
-                        if _u.get('email', '').strip().lower() == str(user_id).strip().lower():
-                            _numeric_id = str(_u.get('id', '')).strip()
-                            database.set_global_setting(f'franchise_ids_{user_id}', '')
-                            session['user_id'] = _numeric_id
-                            session['user_email'] = user_id
-                            user_id = _numeric_id
-                            log_debug(f"[map] Resolved email → CRM ID {_numeric_id} via fresh fetch.")
-                            break
-                except Exception as _e:
-                    log_debug(f"[map] Email→ID resolution failed: {_e}")
+            user_id = _numeric_id
+            log_debug(f"[map] Resolved email {_orig_email} → CRM ID {_numeric_id}.")
 
     franchise_ids_for_filter = None   # None = admin
     franchise_lookup_succeeded = False  # True once we have a definitive answer
@@ -4979,26 +5236,59 @@ def admin_users_franchise_access():
         elif not crm_users:
             warning_msg = 'No admin token available. Using local user cache.'
 
-        # Track active CRM IDs and emails to prevent phantom or deleted accounts from surfacing
+        # Load & refresh territory mappings (authoritative source for Zoho Team Users across all 360+ territories)
+        mappings_raw = database.get_global_setting('user_territory_mappings', '')
+        mappings_time = float(database.get_global_setting('user_territory_mappings_time', '0') or 0)
+        territory_mappings = {}
+        if mappings_raw:
+            try:
+                territory_mappings = json.loads(mappings_raw)
+            except Exception:
+                territory_mappings = {}
+
+        if atk and (force or not territory_mappings or mappings_time == 0):
+            refreshed_map = _refresh_user_mappings(atk)
+            if refreshed_map is not None:
+                territory_mappings = refreshed_map
+        elif atk and (now_ts - mappings_time >= 3600):
+            # Non-blocking background refresh when 1-hour TTL expires
+            threading.Thread(target=_refresh_user_mappings, args=(atk,), daemon=True).start()
+
+        # Load manual overrides early so pre-assigned users are never hidden or purged
+        overrides_raw = database.get_global_setting('user_franchise_overrides', '{}')
+        try:
+            overrides = json.loads(overrides_raw)
+        except Exception:
+            overrides = {}
+        overrides_by_lower = {str(k).strip().lower(): v for k, v in overrides.items() if k}
+
+        # Track active CRM IDs and emails across BOTH Regular Users AND active Territory Team Users
         active_crm_ids = {str(u.get('id', '')).strip() for u in crm_users if u.get('id')}
         active_crm_emails = {str(u.get('email', '')).lower().strip() for u in crm_users if u.get('email')}
+        for em_k, udet in territory_mappings.items():
+            em_l = (em_k or '').lower().strip()
+            if em_l:
+                active_crm_emails.add(em_l)
+            t_uid = str(udet.get('id', '')).strip()
+            if t_uid:
+                active_crm_ids.add(t_uid)
 
-        # Purge orphaned franchise cache entries for deleted/non-active CRM user IDs
-        if active_crm_ids:
+        # Purge orphaned franchise cache entries ONLY for numeric IDs absent from both Regular & Team active users
+        if active_crm_ids and territory_mappings:
             try:
                 conn_clean = database.get_db_connection()
                 c_rows = database.exec_query(conn_clean, "SELECT key FROM global_settings WHERE key LIKE 'franchise_ids_%'", fetchall=True)
                 for cr in (c_rows or []):
                     raw_key = cr['key']
                     k_val = raw_key.replace('franchise_ids_', '').strip()
-                    if k_val.isdigit() and k_val not in active_crm_ids:
+                    if k_val.isdigit() and k_val not in active_crm_ids and k_val.lower() not in overrides_by_lower:
                         database.exec_query(conn_clean, "DELETE FROM global_settings WHERE key = ?", (raw_key,))
                 conn_clean.commit()
                 conn_clean.close()
             except Exception as ec:
                 log_debug(f"[cleanup] Error cleaning phantom franchise keys: {ec}")
 
-        # Build unified user dictionary to guarantee ALL active users from CRM and Database are present
+        # Build unified user dictionary to guarantee ALL active users from CRM, Territories, Overrides, and DB are present
         users_map = {}
 
         # a) Local Database users (app_users - users who logged in and have valid email)
@@ -5021,7 +5311,8 @@ def admin_users_franchise_access():
         except Exception as e_db:
             log_debug(f"[users-franchise-access] Error loading DB users: {e_db}")
 
-        # b) Fresh & Cached CRM users (team users, admins, franchise staff)
+        # b) Fresh & Cached CRM Regular Users
+        crm_regular_emails = set()
         for u in crm_users:
             uid = str(u.get('id', '')).strip()
             email = (u.get('email') or '').lower().strip()
@@ -5030,47 +5321,73 @@ def admin_users_franchise_access():
                 continue
             if not email or '@' not in email or '.' not in email:
                 continue
+            crm_regular_emails.add(email)
             if email in users_map:
                 users_map[email].update(u)
             else:
                 users_map[email] = u
 
-        # c) Territory mappings
-        mappings_raw = database.get_global_setting('user_territory_mappings', '')
-        if mappings_raw:
-            try:
-                for em, udet in json.loads(mappings_raw).items():
-                    em_lower = (em or '').lower().strip()
-                    if em_lower and '@' in em_lower and '.' in em_lower:
-                        if em_lower not in users_map:
-                            users_map[em_lower] = {
-                                'id': str(udet.get('id', '')),
-                                'email': em_lower,
-                                'full_name': udet.get('name') or em_lower,
-                                'status': 'active',
-                                'role': {'name': 'Standard'},
-                                'profile': {'name': 'Standard'}
-                            }
-            except Exception:
-                pass
+        # c) Territory mappings (authoritative source for Team Users & their Franchise/Role/CRM ID)
+        for em, udet in territory_mappings.items():
+            em_lower = (em or '').lower().strip()
+            if not em_lower or '@' not in em_lower or '.' not in em_lower:
+                continue
+            t_uid = str(udet.get('id') or '').strip()
+            t_name = (udet.get('name') or em_lower).strip()
+            t_role = (udet.get('role') or 'Standard').strip()
+            t_prof = (udet.get('profile') or 'Team User').strip()
+            t_fr = (udet.get('franchise') or '').strip()
+            t_utype = (udet.get('user_type') or udet.get('category') or '').strip()
+            t_conf = udet.get('confirm')
 
-        # d) User overrides
-        overrides_raw = database.get_global_setting('user_franchise_overrides', '{}')
-        try:
-            overrides = json.loads(overrides_raw)
-        except Exception:
-            overrides = {}
+            if em_lower not in users_map:
+                users_map[em_lower] = {
+                    'id': t_uid or em_lower,
+                    'email': em_lower,
+                    'full_name': t_name,
+                    'name': t_name,
+                    'status': 'active',
+                    'confirm': t_conf if t_conf is not None else True,
+                    'Franchise': t_fr,
+                    'role': {'name': t_role or 'Standard'},
+                    'profile': {'name': t_prof or 'Team User'},
+                    'user_type': t_utype,
+                    'is_lite_user': (t_utype == 'Team User' or t_prof.lower() == 'team user'),
+                    'source': 'territory_mapping'
+                }
+            elif em_lower not in crm_regular_emails:
+                # Enrich app_login fallback records (e.g. ckruse / sgilane) with real CRM ID, full name, role & Team User badge
+                existing = users_map[em_lower]
+                if t_uid:
+                    existing['id'] = t_uid
+                if t_name and t_name != em_lower:
+                    existing['full_name'] = t_name
+                    existing['name'] = t_name
+                if t_fr:
+                    existing['Franchise'] = t_fr
+                if t_role:
+                    existing['role'] = {'name': t_role}
+                if t_prof:
+                    existing['profile'] = {'name': t_prof}
+                if t_utype:
+                    existing['user_type'] = t_utype
+                    existing['is_lite_user'] = (t_utype == 'Team User' or t_prof.lower() == 'team user')
+                if t_conf is not None and existing.get('confirm') is None:
+                    existing['confirm'] = t_conf
 
-        for k in overrides.keys():
+        # d) User overrides (including pre-assigned emails before first login)
+        for k, ov_val in overrides.items():
             k_str = str(k).lower().strip()
             if k_str and '@' in k_str and '.' in k_str and k_str not in users_map:
+                ov_name = (ov_val.get('user_name') if isinstance(ov_val, dict) else '') or k_str
                 users_map[k_str] = {
-                    'id': '',
+                    'id': k_str,
                     'email': k_str,
-                    'full_name': k_str,
+                    'full_name': ov_name,
                     'status': 'active',
-                    'role': {'name': 'Standard'},
-                    'profile': {'name': 'Standard'}
+                    'role': {'name': 'Pre-Assigned'},
+                    'profile': {'name': 'Pre-Assigned'},
+                    'source': 'manual_override'
                 }
 
         # Deduplicate users by email (primary key)
@@ -5108,26 +5425,7 @@ def admin_users_franchise_access():
             for uid in _extract_user_ids_from_field(f.get('Franchise_Standard_Users')):
                 user_to_franchises.setdefault(uid, {})[fid] = f_item
 
-        # 3. Load territory mappings once
-        territory_mappings = {}
-        if mappings_raw:
-            try:
-                territory_mappings = json.loads(mappings_raw)
-            except Exception:
-                pass
-        if not territory_mappings and atk:
-            # Dispatch territory mapping refresh in background so web request is never blocked
-            threading.Thread(target=_refresh_user_mappings, args=(atk,), daemon=True).start()
-
         # 4. Resolve franchise access for each user in-memory (0 network calls in this loop!)
-        STOP_WORDS = {
-            'pirtek', 'north', 'south', 'east', 'west', 'central', 'area', 'region',
-            'territory', 'city', 'center', 'service', 'the', 'and', 'for', 'inc', 'llc',
-            'mobile', 'van', 'sales', 'tech', 'shop', 'hose', 'truck', 'fleet', 'general',
-            'standard', 'commercial', 'industrial', 'tier', 'level', 'county', 'state',
-            'us', 'usa', 'ia', 'il', 'ne', 'mo', 'ks', 'mn', 'wi', 'sd'
-        }
-
         user_list = []
         for u in unified_users:
             u_id = str(u.get('id', '')).strip()
@@ -5142,9 +5440,19 @@ def admin_users_franchise_access():
                 continue
             if re.match(r'^\d+$', u_name):
                 continue
+
+            # Check override by ID or email (case-insensitive)
+            user_override = (
+                overrides.get(u_id)
+                or overrides_by_lower.get(u_id.lower())
+                or (overrides.get(u_email) if u_email else None)
+                or (overrides_by_lower.get(u_email) if u_email else None)
+            )
+            has_override = bool(user_override)
+
             if active_crm_ids or active_crm_emails:
                 is_crm_active = (u_id and u_id in active_crm_ids) or (u_email and u_email in active_crm_emails)
-                if not is_crm_active and u.get('source') != 'app_login':
+                if not is_crm_active and u.get('source') not in ('app_login', 'territory_mapping', 'manual_override') and not has_override:
                     continue
 
             u_role = u.get('role', {}).get('name', '') if isinstance(u.get('role'), dict) else str(u.get('role', ''))
@@ -5158,10 +5466,6 @@ def admin_users_franchise_access():
                 'corporate' in u_role.lower() or
                 u_email.endswith('@pirtekusa.com')
             )
-
-            # Check override by ID or email
-            user_override = overrides.get(u_id) or (overrides.get(u_email) if u_email else None)
-            has_override = bool(user_override)
 
             if has_override:
                 assigned_ids = user_override.get('ids', [])
@@ -5177,7 +5481,7 @@ def admin_users_franchise_access():
                 assigned_dict = {}
                 debug_trace = []
 
-                # Strategy 1: Franchises module fields (Admin/Standard User)
+                # Strategy 1: Franchises module fields (Admin/Standard User via Franchises_X_Users)
                 if u_id and u_id in user_to_franchises:
                     for fid, fobj in user_to_franchises[u_id].items():
                         assigned_dict[fid] = fobj
@@ -5192,6 +5496,8 @@ def admin_users_franchise_access():
                             break
 
                 u_fname = u.get('Franchise') or u.get('franchise') or (u_detail.get('franchise') if u_detail else None)
+                if isinstance(u_fname, dict):
+                    u_fname = u_fname.get('name') or u_fname.get('Name') or ''
                 if u_fname:
                     u_fname_clean = str(u_fname).strip().lower()
                     match = franchise_by_name.get(u_fname_clean) or franchise_by_name.get(u_fname_clean.replace('pirtek', '').strip())
@@ -5202,12 +5508,7 @@ def admin_users_franchise_access():
                 # Strategy 3: Territory-based matching ONLY if no explicit franchise was found!
                 if not assigned_dict and u_detail and u_detail.get('territories'):
                     for tname in u_detail.get('territories', []):
-                        t_lower = tname.strip().lower()
-                        tokens = [tok for tok in t_lower.replace('_', ' ').split() if len(tok) > 2 and tok not in STOP_WORDS]
-                        t_clean = t_lower.replace('pirtek', '').replace('_', ' ').strip()
-                        for sw in STOP_WORDS:
-                            t_clean = t_clean.replace(sw, '').strip()
-
+                        t_clean, tokens = _clean_territory_name(tname)
                         if not t_clean or len(t_clean) < 3:
                             continue
 
@@ -5215,11 +5516,13 @@ def admin_users_franchise_access():
                         for f in crm_franchises:
                             fid = str(f.get('id', '')).strip()
                             fname = f.get('Name') or f.get('name', '')
-                            if not fid or not fname: continue
-                            f_clean = fname.lower().replace('pirtek', '').strip()
+                            if not fid or not fname:
+                                continue
+                            f_clean = re.sub(r'[_\-]+', ' ', fname.lower()).replace('pirtek', '').strip()
+                            exact_clean = bool(f_clean) and (t_clean == f_clean)
                             direct = bool(f_clean) and len(f_clean) >= 3 and (f_clean in t_clean or (len(t_clean) >= 5 and t_clean in f_clean))
                             tok_m = bool(tokens) and len(tokens) >= 2 and all(tok in fname.lower() for tok in tokens)
-                            if direct or tok_m:
+                            if exact_clean or direct or tok_m:
                                 fpirtek = f.get('Pirtek_Franchise_ID', '') or ''
                                 assigned_dict[fid] = {'id': fid, 'name': fname, 'pirtek_id': fpirtek}
                                 debug_trace.append(f"Territory '{tname}' match: {fname}")
@@ -5228,31 +5531,35 @@ def admin_users_franchise_access():
                         if not matched_t:
                             debug_trace.append(f"Unmatched territory: {tname}")
 
-                # Strategy 4: Profile Name, Role Name, Department, City, Alias, or Email Domain match
+                # Strategy 4: Role Name, Department, City, Alias, Profile Name, or Email Domain match
                 if not assigned_dict:
                     prof_name = u_profile or ''
                     role_name = u_role or ''
                     dept_name = str(u.get('department') or '').strip()
                     city_name = str(u.get('city') or '').strip()
                     alias_name = str(u.get('alias') or '').strip()
-                    u_fr = str(u.get('Franchise') or u.get('franchise') or '').strip()
-                    hints = [prof_name, role_name, dept_name, city_name, alias_name, u_fr]
+                    u_fr = u.get('Franchise') or u.get('franchise') or ''
+                    if isinstance(u_fr, dict):
+                        u_fr = u_fr.get('name') or u_fr.get('Name') or ''
+                    u_fr = str(u_fr).strip()
+                    hints = [u_fr, role_name, dept_name, city_name, alias_name, prof_name]
                     if u_email:
                         e_dom = u_email.split('@')[-1].split('.')[0].replace('pirtek', '').strip()
                         if e_dom:
                             hints.append(e_dom)
                     for hint in hints:
-                        if not hint or hint.lower() in ('standard', 'administrator', 'admin', 'unknown'):
+                        if not hint or hint.strip().lower() in _GENERIC_ROLE_PROFILE_NAMES:
                             continue
                         h_clean = hint.lower().replace('pirtek', '').replace('_', ' ').replace('-', ' ').strip()
-                        if len(h_clean) < 3:
+                        if len(h_clean) < 3 or h_clean in _GENERIC_ROLE_PROFILE_NAMES:
                             continue
                         matched_h = franchise_by_name.get(h_clean) or franchise_by_name.get(h_clean.replace(' ', ''))
                         if not matched_h:
                             for f in crm_franchises:
                                 fname = f.get('Name') or f.get('name', '')
                                 fid = str(f.get('id', '')).strip()
-                                if not fid or not fname: continue
+                                if not fid or not fname:
+                                    continue
                                 fn_clean = fname.lower().replace('pirtek', '').replace('_', ' ').replace('-', ' ').strip()
                                 if (h_clean == fn_clean or
                                     h_clean.replace(' ', '') == fn_clean.replace(' ', '') or
@@ -5436,11 +5743,13 @@ def admin_user_franchise_override():
             })
 
         # ── Save Manual Override branch ──────────────────────────────────────
+        user_name = str(data.get('user_name', '')).strip()
         all_franchises = _get_franchises_for_ui(session.get('user_id'), is_admin=True)
         f_map = {str(f['id']): (f.get('name') or f.get('Name') or f'Franchise {f["id"]}') for f in all_franchises if 'id' in f}
+        fp_map = {str(f['id']): str(f.get('pirtek_id') or f.get('Pirtek_Franchise_ID') or '') for f in all_franchises if 'id' in f}
 
         names = [f_map.get(fid, f'Franchise {fid}') for fid in franchise_ids]
-        pirtek_ids = ['' for _ in franchise_ids]
+        pirtek_ids = [fp_map.get(fid, '') for fid in franchise_ids]
 
         override_entry = {
             'ids': franchise_ids,
@@ -5449,6 +5758,8 @@ def admin_user_franchise_override():
             'updated_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'updated_by': session.get('user_name', 'Administrator')
         }
+        if user_name:
+            override_entry['user_name'] = user_name
 
         for k in keys_to_update:
             overrides[k] = override_entry
@@ -5514,24 +5825,21 @@ def admin_impersonate_user():
     resolved_crm_id = target_user_id
     resolved_email = target_email
 
-    # 1. Search cached CRM users
-    raw_users = database.get_global_setting('cached_crm_users', '')
-    if raw_users:
-        try:
-            for u in json.loads(raw_users):
-                u_id = str(u.get('id', '')).strip()
-                u_em = str(u.get('email', '')).strip().lower()
-                if (target_user_id and u_id == target_user_id) or (target_email and u_em == target_email):
-                    resolved_crm_id = u_id
-                    resolved_email = u_em
-                    target_name = u.get('full_name') or u.get('name') or u_em or target_name
-                    prof = u.get('profile', {})
-                    target_profile = prof.get('name', 'Standard') if isinstance(prof, dict) else str(prof)
-                    role = u.get('role', {})
-                    target_role = role.get('name', 'Standard') if isinstance(role, dict) else str(role)
-                    break
-        except Exception:
-            pass
+    # 1. Search cached Regular & Team CRM users
+    resolved_u = _resolve_crm_user_by_email(target_email or target_user_id, allow_network=False)
+    if not resolved_u and target_user_id and target_email:
+        resolved_u = _resolve_crm_user_by_email(target_user_id, allow_network=False)
+    if resolved_u:
+        if resolved_u.get('id'):
+            resolved_crm_id = resolved_u['id']
+        if resolved_u.get('email'):
+            resolved_email = resolved_u['email']
+        if resolved_u.get('name'):
+            target_name = resolved_u['name']
+        if resolved_u.get('profile'):
+            target_profile = resolved_u['profile']
+        if resolved_u.get('role'):
+            target_role = resolved_u['role']
 
     # 2. Search database app_users
     if not resolved_email or target_name == target_user_id:

@@ -361,11 +361,16 @@ def fetch_user_info(access_token):
                 f"{profile.get('First_Name', '')} {profile.get('Last_Name', '')}".strip()
             )
             user_email = (profile.get('Email') or '').lower().strip()
-            user_id = profile.get('ZAUID') or user_email or 'unknown'
+            zauid = str(profile.get('ZAUID') or profile.get('ZUID') or '').strip()
+            # Always prefer user_email over ZAUID as the fallback identifier:
+            # ZAUID is a Zoho Accounts ID (not a Zoho CRM User ID), so returning email
+            # allows app.py to deterministically resolve the user's real 19-digit CRM ID.
+            user_id = user_email or zauid or 'unknown'
             return {
                 'users': [{
                     'id': str(user_id),
                     'email': user_email,
+                    'zuid': zauid,
                     'full_name': full_name,
                     'last_name': profile.get('Last_Name', ''),
                     'profile': {'name': 'Standard', 'id': 'standard'}
