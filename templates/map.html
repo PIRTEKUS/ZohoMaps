@@ -847,6 +847,9 @@ window.toggleFranchiseBoundaries = function() {
     window.routeMaxStops = {{ route_max_stops | tojson | safe }};
     window.franchiseBoundaries = {{ franchise_boundaries | safe }};
     window.userFranchiseIds = {{ user_franchises | map(attribute='id') | list | tojson | safe }};
+    window.isAdminUser = {{ is_admin | default(false) | tojson | safe }};
+    window.isImpersonating = {{ is_impersonating | default(false) | tojson | safe }};
+    window.initialFranchiseBounds = {{ initial_franchise_bounds | default(none) | tojson | safe }};
     window.boundaryStyleConfig = {
         color: {{ boundary_color | tojson | safe }},
         fillOpacity: parseFloat({{ boundary_fill_opacity | tojson | safe }}),

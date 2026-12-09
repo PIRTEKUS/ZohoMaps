@@ -528,6 +528,91 @@ def clear_module_records(user_id, module_name):
     conn.commit()
     conn.close()
 
+
+def purge_user_cached_records(user_identifiers):
+    """Purge cached coordinate rows from module_records for specific non-global user IDs/emails.
+
+    Preserves hidden-record tombstones (lat IS NULL OR lng IS NULL) and never touches
+    the shared global cache ('__global__' / 'global').
+    """
+    cleaned = []
+    seen = set()
+    for raw_uid in (user_identifiers or []):
+        uid = str(raw_uid or '').strip()
+        if not uid or uid.lower() in ('__global__', 'global'):
+            continue
+        candidates = [uid]
+        if '@' in uid and uid.lower() != uid:
+            candidates.append(uid.lower())
+        for cand in candidates:
+            if cand.lower() in ('__global__', 'global'):
+                continue
+            if cand not in seen:
+                seen.add(cand)
+                cleaned.append(cand)
+    if not cleaned:
+        return 0
+
+    conn = get_db_connection()
+    try:
+        placeholders = ', '.join(['?' for _ in cleaned])
+        cur = exec_query(
+            conn,
+            f"""DELETE FROM module_records
+                WHERE user_id IN ({placeholders})
+                  AND user_id NOT IN ('__global__', 'global')
+                  AND lat IS NOT NULL AND lng IS NOT NULL""",
+            tuple(cleaned)
+        )
+        if not IS_POSTGRES:
+            conn.commit()
+        return getattr(cur, 'rowcount', 0) or 0
+    finally:
+        conn.close()
+
+
+def get_franchise_records_bounds(franchise_ids):
+    """Return {'min_lat', 'max_lat', 'min_lng', 'max_lng'} across global records for franchise_ids."""
+    cleaned = []
+    seen = set()
+    for raw_fid in (franchise_ids or []):
+        fid = str(raw_fid or '').strip()
+        if not fid or fid.startswith('territory_'):
+            continue
+        if fid not in seen:
+            seen.add(fid)
+            cleaned.append(fid)
+    if not cleaned:
+        return None
+
+    conn = get_db_connection()
+    try:
+        placeholders = ', '.join(['?' for _ in cleaned])
+        row = exec_query(
+            conn,
+            f"""SELECT MIN(lat) AS min_lat, MAX(lat) AS max_lat,
+                       MIN(lng) AS min_lng, MAX(lng) AS max_lng,
+                       COUNT(*) AS cnt
+                FROM module_records
+                WHERE user_id IN ('__global__', 'global')
+                  AND franchise_id IN ({placeholders})
+                  AND lat IS NOT NULL AND lng IS NOT NULL""",
+            tuple(cleaned),
+            fetchone=True
+        )
+        if not row or not row['cnt']:
+            return None
+        if any(row[k] is None for k in ('min_lat', 'max_lat', 'min_lng', 'max_lng')):
+            return None
+        return {
+            'min_lat': float(row['min_lat']),
+            'max_lat': float(row['max_lat']),
+            'min_lng': float(row['min_lng']),
+            'max_lng': float(row['max_lng']),
+        }
+    finally:
+        conn.close()
+
 # ── Global Nightly Cache (user_id = '__global__') ─────────────────────────────
 
 GLOBAL_USER = '__global__'

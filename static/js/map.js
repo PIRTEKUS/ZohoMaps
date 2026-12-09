@@ -287,6 +287,12 @@ async function initMap() {
     // Also keep direct click on the button (handled in map.html as searchArea())
     window.fetchData = loadMapData;
 
+    // Capture impersonation state BEFORE replaceState strips ?impersonated=true from location.search
+    const initialUrlParams = new URLSearchParams(window.location.search);
+    const isImpersonatedEntry = Boolean(
+        window.isImpersonating || initialUrlParams.get('impersonated') === 'true'
+    );
+
     // Clean up query parameters / deep-link path from URL bar back to main URL ({mainURL}) without page reload
     if (window.history && window.history.replaceState) {
         if (window.location.search || (window.location.pathname !== '/' && window.location.pathname !== '')) {
@@ -317,8 +323,12 @@ async function initMap() {
             });
         }, 150);
     } else {
-        // Try HTML5 geolocation
-        if (navigator.geolocation) {
+        const assignedBounds = getAssignedFranchiseLatLngBounds();
+        if (isImpersonatedEntry && assignedBounds) {
+            // Impersonation: immediately center/fit on the impersonated user's franchise territory
+            // rather than the Admin's own browser GPS/IP location.
+            focusMapOnAssignedBounds(assignedBounds);
+        } else if (navigator.geolocation) {
             navigator.geolocation.getCurrentPosition(
                 (position) => {
                     const pos = {
@@ -328,6 +338,10 @@ async function initMap() {
                     // Store for distance-sort in record list
                     window.userLat = pos.lat;
                     window.userLng = pos.lng;
+                    if (assignedBounds && !isPositionNearBounds(pos, assignedBounds)) {
+                        focusMapOnAssignedBounds(assignedBounds);
+                        return;
+                    }
                     setTimeout(() => {
                         google.maps.event.trigger(map, 'resize');
                         map.setCenter(pos);
@@ -335,11 +349,11 @@ async function initMap() {
                         google.maps.event.addListenerOnce(map, 'idle', loadMapData);
                     }, 150);
                 },
-                () => { tryIPFallback(); },
+                () => { tryIPFallback(assignedBounds); },
                 { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
             );
         } else {
-            tryIPFallback();
+            tryIPFallback(assignedBounds);
         }
     }
 
@@ -347,21 +361,114 @@ async function initMap() {
     renderFranchiseBoundaries();
 }
 
-async function tryIPFallback() {
+function getAssignedFranchiseLatLngBounds() {
+    if (window.isAdminUser || !Array.isArray(window.userFranchiseIds) || window.userFranchiseIds.length === 0) {
+        return null;
+    }
+    const bounds = new google.maps.LatLngBounds();
+    const extendFromBoundary = (boundary) => {
+        if (!boundary || !boundary.coordinates) return;
+        const processRing = (ring) => {
+            if (!Array.isArray(ring)) return;
+            ring.forEach(pt => {
+                if (Array.isArray(pt) && pt.length >= 2) {
+                    const lng = Number(pt[0]);
+                    const lat = Number(pt[1]);
+                    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+                        bounds.extend(new google.maps.LatLng(lat, lng));
+                    }
+                }
+            });
+        };
+        if (boundary.type === 'Polygon') {
+            boundary.coordinates.forEach(processRing);
+        } else if (boundary.type === 'MultiPolygon') {
+            boundary.coordinates.forEach(poly => {
+                if (Array.isArray(poly)) poly.forEach(processRing);
+            });
+        }
+    };
+
+    if (window.franchiseBoundaries) {
+        window.userFranchiseIds.forEach(fid => {
+            const key = String(fid || '').trim();
+            if (key && window.franchiseBoundaries[key]) {
+                extendFromBoundary(window.franchiseBoundaries[key]);
+            }
+        });
+    }
+
+    // Fallback: fit cached global record bounds for the assigned franchise(s) if no KML boundary is stored
+    const fb = window.initialFranchiseBounds;
+    if (bounds.isEmpty() && fb &&
+        Number.isFinite(Number(fb.min_lat)) && Number.isFinite(Number(fb.max_lat)) &&
+        Number.isFinite(Number(fb.min_lng)) && Number.isFinite(Number(fb.max_lng))) {
+        bounds.extend(new google.maps.LatLng(Number(fb.min_lat), Number(fb.min_lng)));
+        bounds.extend(new google.maps.LatLng(Number(fb.max_lat), Number(fb.max_lng)));
+    }
+
+    return bounds.isEmpty() ? null : bounds;
+}
+
+function isPositionNearBounds(pos, bounds, marginDeg = 0.75) {
+    if (!pos || !bounds) return false;
+    const sw = bounds.getSouthWest();
+    const ne = bounds.getNorthEast();
+    return (
+        pos.lat >= sw.lat() - marginDeg &&
+        pos.lat <= ne.lat() + marginDeg &&
+        pos.lng >= sw.lng() - marginDeg &&
+        pos.lng <= ne.lng() + marginDeg
+    );
+}
+
+function focusMapOnAssignedBounds(bounds) {
+    if (!bounds || bounds.isEmpty()) return;
+    const center = bounds.getCenter();
+    window.userLat = center.lat();
+    window.userLng = center.lng();
+
+    setTimeout(() => {
+        window.isProgrammaticMove = true;
+        google.maps.event.trigger(map, 'resize');
+        map.fitBounds(bounds);
+        google.maps.event.addListenerOnce(map, 'idle', () => {
+            window.isProgrammaticMove = false;
+            if (typeof map.getZoom === 'function' && map.getZoom() > 14) {
+                map.setZoom(14);
+            }
+            const btn = document.getElementById('search-area-btn');
+            if (btn) btn.style.display = 'none';
+            loadMapData();
+        });
+    }, 150);
+}
+
+async function tryIPFallback(assignedBounds = null) {
     try {
         const res = await fetch('https://ipapi.co/json/');
         const data = await res.json();
         if (data.latitude && data.longitude) {
-            window.userLat = data.latitude;
-            window.userLng = data.longitude;
-            map.setCenter({ lat: data.latitude, lng: data.longitude });
+            const ipPos = { lat: Number(data.latitude), lng: Number(data.longitude) };
+            if (assignedBounds && !isPositionNearBounds(ipPos, assignedBounds)) {
+                focusMapOnAssignedBounds(assignedBounds);
+                return;
+            }
+            window.userLat = ipPos.lat;
+            window.userLng = ipPos.lng;
+            map.setCenter(ipPos);
             map.setZoom(8);
+            google.maps.event.addListenerOnce(map, 'idle', loadMapData);
+            return;
         }
     } catch (e) {
         console.error('IP fallback failed:', e);
-    } finally {
-        google.maps.event.addListenerOnce(map, 'idle', loadMapData);
     }
+    if (assignedBounds) {
+        focusMapOnAssignedBounds(assignedBounds);
+        return;
+    }
+    google.maps.event.addListenerOnce(map, 'idle', loadMapData);
 }
 
 async function loadMapData(forceIncludeHidden = false) {
@@ -399,7 +506,7 @@ async function loadMapData(forceIncludeHidden = false) {
             sync_max_lat: sync_max_lat,
             sync_min_lng: sync_min_lng,
             sync_max_lng: sync_max_lng,
-            sync: 'true'
+            sync: window.isImpersonating ? 'false' : 'true'
         });
 
         if (forceIncludeHidden || window.hasExplicitlyUnhiddenSecondary) {

@@ -8,8 +8,11 @@ import re
 import time
 import datetime
 import os
+import ast
+import shutil
 import hashlib
 import threading
+import subprocess as _sp
 from datetime import timedelta
 
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -76,17 +79,89 @@ limiter = Limiter(
 GOOGLE_MAPS_API_KEY = os.environ.get('GOOGLE_MAPS_API_KEY') or _google_cfg.get('maps_api_key', '')
 
 # ── App version (git commit hash + date) ─────────────────────────────────────
-import subprocess as _sp
-try:
-    _commit = _sp.check_output(['git', 'rev-parse', '--short', 'HEAD'],
-                               cwd=os.path.dirname(os.path.abspath(__file__)),
-                               stderr=_sp.DEVNULL).decode().strip()
-    _date   = _sp.check_output(['git', 'log', '-1', '--format=%ci', '--date=short'],
-                               cwd=os.path.dirname(os.path.abspath(__file__)),
-                               stderr=_sp.DEVNULL).decode().strip()[:10]
-    APP_VERSION = f'{_commit} ({_date})'
-except Exception:
-    APP_VERSION = 'unknown'
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _resolve_app_version(base_dir=None, git_candidates=None):
+    """Resolve short git commit + commit date cleanly even under restricted systemd PATH."""
+    base_dir = base_dir or BASE_DIR
+    if git_candidates is None:
+        raw_candidates = []
+        which_git = shutil.which('git')
+        if which_git:
+            raw_candidates.append(which_git)
+        raw_candidates.extend(['/usr/bin/git', '/usr/local/bin/git', '/bin/git'])
+        candidates = []
+        seen = set()
+        for c in raw_candidates:
+            if c and c not in seen and os.path.isfile(c) and os.access(c, os.X_OK):
+                seen.add(c)
+                candidates.append(c)
+    else:
+        candidates = [c for c in git_candidates if c and os.path.isfile(c) and os.access(c, os.X_OK)]
+
+    for git_bin in candidates:
+        try:
+            commit = _sp.check_output(
+                [git_bin, '-c', f'safe.directory={base_dir}', 'rev-parse', '--short', 'HEAD'],
+                cwd=base_dir,
+                stderr=_sp.DEVNULL,
+                timeout=5,
+            ).decode().strip()
+            commit_date = _sp.check_output(
+                [git_bin, '-c', f'safe.directory={base_dir}', 'log', '-1', '--format=%ci', '--date=short'],
+                cwd=base_dir,
+                stderr=_sp.DEVNULL,
+                timeout=5,
+            ).decode().strip()[:10]
+            if commit and commit_date:
+                return f'{commit} ({commit_date})'
+        except Exception:
+            continue
+
+    # Pure-Python .git/HEAD fallback when git executable cannot run
+    try:
+        git_dir = os.path.join(base_dir, '.git')
+        head_path = os.path.join(git_dir, 'HEAD')
+        if os.path.isfile(head_path):
+            with open(head_path, 'r', encoding='utf-8') as f:
+                head_txt = f.read().strip()
+            full_sha = ''
+            mtime_path = head_path
+            if head_txt.startswith('ref:'):
+                ref_rel = head_txt.split(':', 1)[1].strip()
+                ref_file = os.path.join(git_dir, *ref_rel.split('/'))
+                if os.path.isfile(ref_file):
+                    with open(ref_file, 'r', encoding='utf-8') as rf:
+                        full_sha = rf.read().strip()
+                    mtime_path = ref_file
+                else:
+                    packed_path = os.path.join(git_dir, 'packed-refs')
+                    if os.path.isfile(packed_path):
+                        with open(packed_path, 'r', encoding='utf-8') as pf:
+                            for line in pf:
+                                line = line.strip()
+                                if not line or line.startswith('#') or line.startswith('^'):
+                                    continue
+                                parts = line.split(' ', 1)
+                                if len(parts) == 2 and parts[1].strip() == ref_rel:
+                                    full_sha = parts[0].strip()
+                                    mtime_path = packed_path
+                                    break
+            else:
+                full_sha = head_txt
+
+            if full_sha:
+                short_sha = full_sha[:7]
+                date_str = datetime.datetime.fromtimestamp(os.path.getmtime(mtime_path)).strftime('%Y-%m-%d')
+                return f'{short_sha} ({date_str})'
+    except Exception:
+        pass
+
+    return 'unknown'
+
+
+APP_VERSION = _resolve_app_version(BASE_DIR)
 
 import uuid
 CACHE_BUST = APP_VERSION if APP_VERSION != 'unknown' else str(uuid.uuid4())[:8]
@@ -716,7 +791,13 @@ def index():
     )
     
     is_admin = session.get('is_admin', False)
+    is_impersonating = bool(session.get('impersonator_admin'))
     user_franchises = _get_franchises_for_ui(session.get('user_id'), is_admin)
+    initial_franchise_bounds = None
+    if not is_admin and user_franchises:
+        initial_franchise_bounds = database.get_franchise_records_bounds(
+            [f['id'] for f in user_franchises if f.get('id')]
+        )
     cluster_config = _get_cluster_config()
     route_max_stops = database.get_global_setting('route_max_stops', '10')
     franchise_boundaries = database.get_global_setting('franchise_boundaries', '{}')
@@ -725,12 +806,14 @@ def index():
         google_maps_api_key=GOOGLE_MAPS_API_KEY,
         configs=effective_configs,
         is_admin=is_admin,
+        is_impersonating=is_impersonating,
         show_console=show_console,
         target_module=resolved_module,
         target_record_id=target_record_id,
         target_lat=target_lat,
         target_lng=target_lng,
         user_franchises=user_franchises,
+        initial_franchise_bounds=initial_franchise_bounds,
         cluster_config=cluster_config,
         route_max_stops=route_max_stops,
         franchise_boundaries=franchise_boundaries,
@@ -767,7 +850,13 @@ def index_with_record(module_name, record_id):
     )
         
     is_admin = session.get('is_admin', False)
+    is_impersonating = bool(session.get('impersonator_admin'))
     user_franchises = _get_franchises_for_ui(session.get('user_id'), is_admin)
+    initial_franchise_bounds = None
+    if not is_admin and user_franchises:
+        initial_franchise_bounds = database.get_franchise_records_bounds(
+            [f['id'] for f in user_franchises if f.get('id')]
+        )
     cluster_config = _get_cluster_config()
     route_max_stops = database.get_global_setting('route_max_stops', '10')
     franchise_boundaries = database.get_global_setting('franchise_boundaries', '{}')
@@ -776,12 +865,14 @@ def index_with_record(module_name, record_id):
         google_maps_api_key=GOOGLE_MAPS_API_KEY,
         configs=effective_configs,
         is_admin=is_admin,
+        is_impersonating=is_impersonating,
         show_console=show_console,
         target_module=resolved_module,
         target_record_id=record_id,
         target_lat=target_lat,
         target_lng=target_lng,
         user_franchises=user_franchises,
+        initial_franchise_bounds=initial_franchise_bounds,
         cluster_config=cluster_config,
         route_max_stops=route_max_stops,
         franchise_boundaries=franchise_boundaries,
@@ -2273,6 +2364,126 @@ def _get_user_franchise_ids(user_id, admin_token, force_refresh=False):
     log_debug(f"[franchise_ids] user {user_id} -> {len(results['ids'])} franchise(s): {results['names']}")
     return results
 
+# Franchise field per module — must match FRANCHISE_FIELD_MAP in do_sync_module
+_NIGHTLY_FRANCHISE_FIELD_MAP = {
+    'Accounts':          'Franchise',
+    'Leads':             'Select_Your_Franchise1',
+    'Ship_To_Addresses': 'Franchise',
+}
+
+_FRANCHISE_CANDIDATE_FIELDS = (
+    'Franchise',
+    'Select_Your_Franchise1',
+    'Franchise_Name',
+    'Franchises',
+    'Assigned_Franchise',
+    'Franchise_Lookup',
+    'Select Your Franchise',
+    'Franchise Name',
+)
+
+
+def _load_cached_franchise_maps():
+    """Return (fid_to_name, fname_to_id) lookups from cached_all_franchises."""
+    cached_franchises_raw = database.get_global_setting('cached_all_franchises', '[]')
+    fid_to_name = {}
+    fname_to_id = {}
+    try:
+        for f in json.loads(cached_franchises_raw):
+            _fid = str(f.get('id', '')).strip()
+            _fname = str(f.get('name') or f.get('Name') or '').strip()
+            if _fid:
+                fid_to_name[_fid] = _fname
+                if _fname:
+                    fname_to_id[_fname.lower()] = _fid
+    except Exception:
+        pass
+    return fid_to_name, fname_to_id
+
+
+def _resolve_franchise_field_for_module(module_name):
+    """Return known franchise lookup API field for module_name, if any."""
+    ff = _NIGHTLY_FRANCHISE_FIELD_MAP.get(module_name)
+    if ff:
+        return ff
+    cached = database.get_global_setting(f'cached_fields_{module_name}', '')
+    if cached:
+        try:
+            api_names = {f.get('api_name') for f in json.loads(cached) if f.get('api_name')}
+            for cand in _FRANCHISE_CANDIDATE_FIELDS:
+                if cand in api_names:
+                    return cand
+        except Exception:
+            pass
+    return None
+
+
+def _extract_record_franchise_id(record, module_name=None, franchise_field=None, fname_to_id=None):
+    """Extract canonical franchise ID from a CRM record or cached record_data dict."""
+    if not isinstance(record, dict):
+        return None
+
+    primary_ff = franchise_field or (_NIGHTLY_FRANCHISE_FIELD_MAP.get(module_name) if module_name else None)
+    candidate_fields = []
+    if primary_ff:
+        candidate_fields.append(primary_ff)
+    for cf in _FRANCHISE_CANDIDATE_FIELDS:
+        if cf not in candidate_fields:
+            candidate_fields.append(cf)
+
+    def _from_item(val):
+        if isinstance(val, dict):
+            nested_id = val.get('id')
+            if nested_id and not _is_null_string(nested_id):
+                return str(nested_id).strip()
+            nested_name = val.get('name') or val.get('Name') or val.get('display_value')
+            if nested_name and not _is_null_string(nested_name):
+                return str(nested_name).strip()
+            for v in val.values():
+                if isinstance(v, dict) and (v.get('id') or v.get('name')):
+                    res = _from_item(v)
+                    if res:
+                        return res
+            return None
+        if isinstance(val, str):
+            s = val.strip()
+            if not s or _is_null_string(s):
+                return None
+            if s.startswith('{') or s.startswith('['):
+                parsed = None
+                try:
+                    parsed = json.loads(s)
+                except Exception:
+                    try:
+                        parsed = ast.literal_eval(s)
+                    except Exception:
+                        parsed = None
+                if isinstance(parsed, (dict, list)):
+                    return _from_value(parsed)
+            return s
+        if val is not None and not _is_null_string(val):
+            return str(val).strip()
+        return None
+
+    def _from_value(fval):
+        if isinstance(fval, list):
+            for item in fval:
+                res = _from_item(item)
+                if res:
+                    return res
+            return None
+        return _from_item(fval)
+
+    for ff in candidate_fields:
+        cand = _from_value(record.get(ff))
+        if cand:
+            if fname_to_id and cand.lower() in fname_to_id:
+                cand = fname_to_id[cand.lower()]
+            return cand
+
+    return None
+
+
 def build_fields_list(module_name, config, field_metadata):
     """Build a list of up to 50 field API names to fetch from Zoho, prioritizing configured ones."""
     fields = config.get('field_mappings', {})
@@ -2433,6 +2644,11 @@ def do_sync_single_record(user_id, access_token, module_name, record_id, config)
             elif raw_parent:
                 record_data['_dup_parent_id'] = str(raw_parent)
 
+        _, _fname_to_id = _load_cached_franchise_maps()
+        franchise_id = _extract_record_franchise_id(
+            record, module_name=module_name, fname_to_id=_fname_to_id
+        )
+
         database.save_module_records_batch(user_id, [(
             record.get('id'),
             module_name,
@@ -2440,7 +2656,8 @@ def do_sync_single_record(user_id, access_token, module_name, record_id, config)
             lat,
             lng,
             config['marker_color'],
-            record_data
+            record_data,
+            franchise_id
         )])
         
         log_debug(f"--- Raw Zoho API Data for {name} ({record_id}) ---")
@@ -3230,13 +3447,6 @@ def sync_all_modules():
 
 # ── Nightly Global Cache Sync ─────────────────────────────────────────────────
 
-# Franchise field per module — must match FRANCHISE_FIELD_MAP in do_sync_module
-_NIGHTLY_FRANCHISE_FIELD_MAP = {
-    'Accounts':          'Franchise',
-    'Leads':             'Select_Your_Franchise1',
-    'Ship_To_Addresses': 'Franchise',
-}
-
 _nightly_sync_running = False   # simple guard (per-worker); timer uses its own process
 
 
@@ -3980,55 +4190,102 @@ def sync_records_by_bounds(user_id, access_token, min_lat, max_lat, min_lng, max
     # shared module configurations (field mappings, colors, etc.).
     # This tells us WHAT to sync — not WHOSE data to show.
     configs = database.get_effective_configs(user_id, is_admin)
+    _, fname_to_id = _load_cached_franchise_maps()
+
+    allowed_fids = None
+    if not is_admin:
+        try:
+            allowed_fids = {
+                str(f['id']).strip()
+                for f in _get_franchises_for_ui(user_id, is_admin=False)
+                if f.get('id')
+            }
+        except Exception as e:
+            log_debug(f"[area-sync] Failed to resolve allowed franchises for {user_id}: {e}")
+            allowed_fids = set()
+
     total_new = 0
-    
+
     for config in configs:
         module_name = config['module_name']
         fields = config['field_mappings']
         lat_field = fields.get('latitude')
         lng_field = fields.get('longitude')
-        
+
         # Only modules with mapped lat/lng in Zoho can be searched by area
         if not lat_field or not lng_field:
             continue
-            
+
         try:
             # Construct criteria: (Lat > min) AND (Lat < max) AND (Lng > min) AND (Lng < max)
             # Note: Criteria syntax might vary, using standard Zoho V3 pattern
             criteria = f"(({lat_field}:greater_than:{min_lat}) AND ({lat_field}:less_than:{max_lat}) AND ({lng_field}:greater_than:{min_lng}) AND ({lng_field}:less_than:{max_lng}))"
-            
-            # Fetch fields needed
-            fetch_fields = set(['id', fields.get('title_field', 'Name')])
+
+            title_field = fields.get('title_field')
+            name_field = title_field if title_field else (
+                'Account_Name' if module_name == 'Accounts'
+                else ('Full_Name' if module_name in ('Leads', 'Contacts') else 'Name')
+            )
+            franchise_field = _resolve_franchise_field_for_module(module_name)
+
+            # Build ordered, deduplicated field list capped at Zoho's 50-field search limit
+            ordered_fields = []
+            def _add_field(fname):
+                if fname and fname not in ordered_fields and len(ordered_fields) < 50:
+                    ordered_fields.append(fname)
+
+            for base_f in ('id', 'Modified_Time', name_field, lat_field, lng_field, franchise_field):
+                _add_field(base_f)
+
+            df = fields.get('duplicate_filter', {})
+            if df.get('enabled'):
+                for key in ('parent_link_field', 'primary_code_field', 'override_checkbox_field'):
+                    _add_field(df.get(key))
+
             for k, v in fields.items():
                 if k == 'additional_fields' and isinstance(v, list):
-                    fetch_fields.update([f for f in v if f])
-                elif isinstance(v, str) and v:
-                    fetch_fields.add(v)
+                    for af in v:
+                        _add_field(af)
+                elif k != 'duplicate_filter' and isinstance(v, str) and v:
+                    _add_field(v)
 
-            
-            data = zoho_api.search_records(module_name, criteria, access_token, fields=list(fetch_fields))
-            
+            data = zoho_api.search_records(module_name, criteria, access_token, fields=ordered_fields)
+
             if 'data' not in data or not data['data']:
                 continue
-                
+
             new_records = []
             for record in data['data']:
-                # Basic processing (similar to full sync but lighter)
-                name_field = fields.get('title_field', 'Name')
-                name = str(extract_val(record.get(name_field, '')))
-                
+                name_raw = record.get(name_field, record.get('Full_Name', record.get('Name', '')))
+                name = str(extract_val(name_raw))
+
                 try:
                     lat = float(record[lat_field])
                     lng = float(record[lng_field])
-                except:
-                    continue # Skip if no valid coords returned
-                
-                # Build record_data for popup
-                record_data = {}
-                for k, v in record.items():
-                    if k not in ['id', '$', 'Entity_Id']:
-                        record_data[k] = str(extract_val(v))
-                
+                except Exception:
+                    continue  # Skip if no valid coords returned
+
+                franchise_id = _extract_record_franchise_id(
+                    record,
+                    module_name=module_name,
+                    franchise_field=franchise_field,
+                    fname_to_id=fname_to_id
+                )
+                if not is_admin:
+                    if not franchise_id or franchise_id not in allowed_fids:
+                        continue
+
+                # Preserve raw CRM record structure so build_display_record_data & fallbacks work reliably
+                record_data = record.copy()
+                if record.get('Modified_Time') and '_modified_time' not in record_data:
+                    record_data['_modified_time'] = str(record.get('Modified_Time'))
+                if df.get('enabled') and df.get('parent_link_field'):
+                    raw_parent = record.get(df['parent_link_field'])
+                    if isinstance(raw_parent, dict) and 'id' in raw_parent:
+                        record_data['_dup_parent_id'] = raw_parent['id']
+                    elif raw_parent:
+                        record_data['_dup_parent_id'] = str(raw_parent)
+
                 new_records.append((
                     record['id'],
                     module_name,
@@ -4036,16 +4293,17 @@ def sync_records_by_bounds(user_id, access_token, min_lat, max_lat, min_lng, max
                     lat,
                     lng,
                     config['marker_color'],
-                    record_data
+                    record_data,
+                    franchise_id
                 ))
-            
+
             if new_records:
                 database.save_module_records_batch(user_id, new_records)
                 total_new += len(new_records)
-                
+
         except Exception as e:
             log_debug(f"Error in area-sync for {module_name}: {str(e)}")
-            
+
     log_debug(f"Area sync finished. Added/Updated {total_new} records from Zoho.")
     return total_new
 
@@ -4141,8 +4399,14 @@ def get_map_data():
         max_lng = _clamp(float(request.args.get('max_lng', 180)), -180, 180)
     except (ValueError, TypeError):
         return jsonify({'error': 'Invalid map bounds parameters'}), 400
-    do_sync = request.args.get('sync', 'false').lower() == 'true'
-    
+    is_impersonating = bool(session.get('impersonator_admin'))
+    raw_do_sync = request.args.get('sync', 'false').lower() == 'true'
+    # Never trigger viewport area-sync during impersonation: session['access_token'] belongs to the Admin,
+    # which would pull out-of-territory records into the impersonated user's per-user cache.
+    do_sync = raw_do_sync and not is_impersonating
+    if raw_do_sync and is_impersonating:
+        log_debug(f"[map] Suppressed background area-sync for {session.get('user_id')} while impersonation is active.")
+
     if do_sync:
         u_id = str(session.get('user_id', ''))
         now_ts = time.time()
@@ -4244,12 +4508,18 @@ def get_map_data():
         hidden_records = set()
 
     # Query global cache
+    fid_to_name, fname_to_id = _load_cached_franchise_maps()
     global_records = database.get_records_in_bounds_global(
         franchise_ids_for_filter, min_lat, max_lat, min_lng, max_lng, is_admin
     )
-    
-    # Query user's own cache (updated by on-demand syncs, viewport syncs, single record syncs)
-    user_records = database.get_records_in_bounds(user_id, min_lat, max_lat, min_lng, max_lng)
+
+    # During non-admin impersonation, rely strictly on the authoritative __global__ cache
+    # rather than any leftover per-user rows.
+    if is_impersonating and not is_admin:
+        user_records = []
+    else:
+        # Query user's own cache (updated by on-demand syncs, viewport syncs, single record syncs)
+        user_records = database.get_records_in_bounds(user_id, min_lat, max_lat, min_lng, max_lng)
 
     for r in global_records:
         if not isinstance(r.get('record_data'), dict):
@@ -4264,7 +4534,12 @@ def get_map_data():
             r['record_data']['id'] = str(r['id'])
 
     # Merge: user_records takes priority over global_records because they are on-demand / newer.
-    # Filter out hidden records.
+    # Filter out hidden records, and strictly enforce franchise scoping on user_records for non-admins.
+    allowed_fids_set = {
+        str(fid).strip()
+        for fid in (franchise_ids_for_filter or [])
+        if fid
+    }
     record_map = {}
     for r in global_records:
         if (r['id'], r['module_name']) not in hidden_records:
@@ -4272,9 +4547,18 @@ def get_map_data():
     for r in user_records:
         if (r['id'], r['module_name']) not in hidden_records:
             if not is_admin and franchise_ids_for_filter is not None:
-                r_fid = str(r.get('franchise_id') or '')
-                if r_fid and r_fid not in franchise_ids_for_filter:
+                r_fid = str(r.get('franchise_id') or '').strip()
+                if r_fid and r_fid.lower() in fname_to_id:
+                    r_fid = fname_to_id[r_fid.lower()]
+                if not r_fid:
+                    r_fid = _extract_record_franchise_id(
+                        r.get('record_data') or {},
+                        module_name=r.get('module_name'),
+                        fname_to_id=fname_to_id
+                    ) or ''
+                if not r_fid or r_fid not in allowed_fids_set:
                     continue
+                r['franchise_id'] = r_fid
             record_map[(r['id'], r['module_name'])] = r
         
     records = list(record_map.values())
@@ -4341,20 +4625,6 @@ def get_map_data():
 
     include_hidden = request.args.get('include_hidden', 'false').lower() == 'true'
 
-    cached_franchises_raw = database.get_global_setting('cached_all_franchises', '[]')
-    fid_to_name = {}
-    fname_to_id = {}
-    try:
-        for f in json.loads(cached_franchises_raw):
-            _fid = str(f.get('id', '')).strip()
-            _fname = str(f.get('name') or f.get('Name') or '').strip()
-            if _fid:
-                fid_to_name[_fid] = _fname
-                if _fname:
-                    fname_to_id[_fname.lower()] = _fid
-    except Exception:
-        pass
-
     module_labels_cache = {}
     map_points = []
     for r in records:
@@ -4391,28 +4661,13 @@ def get_map_data():
         rec_fid = r.get('franchise_id')
         rec_fname = None
         rd_raw = r.get('record_data') or {}
-        
+
         if not rec_fid and isinstance(rd_raw, dict):
-            for ff in ['Franchise', 'Select_Your_Franchise1', 'Franchise_Name', 'Franchises', 'Assigned_Franchise', 'Franchise_Lookup']:
-                fval = rd_raw.get(ff)
-                if isinstance(fval, list):
-                    for item in fval:
-                        if isinstance(item, dict) and item.get('id'):
-                            rec_fid = str(item['id'])
-                            rec_fname = item.get('name')
-                            break
-                        elif item:
-                            rec_fid = str(item)
-                            break
-                    if rec_fid:
-                        break
-                elif isinstance(fval, dict) and fval.get('id'):
-                    rec_fid = str(fval['id'])
-                    rec_fname = fval.get('name')
-                    break
-                elif fval and not _is_null_string(fval):
-                    rec_fid = str(fval)
-                    break
+            rec_fid = _extract_record_franchise_id(
+                rd_raw,
+                module_name=module_name,
+                fname_to_id=fname_to_id
+            )
 
         if rec_fid:
             rec_fid_str = str(rec_fid).strip()
@@ -5869,6 +6124,28 @@ def admin_impersonate_user():
             'email': session.get('user_email', '')
         }
 
+    # Purge any per-user polluted module_records for the target (and any previously impersonated user)
+    admin_ref = orig_admin or session.get('impersonator_admin') or {}
+    admin_own_ids = {
+        str(admin_ref.get('id') or '').strip().lower(),
+        str(admin_ref.get('email') or '').strip().lower()
+    } - {''}
+    raw_purge_targets = [target_user_id, target_email, resolved_crm_id, resolved_email]
+    if orig_admin:
+        raw_purge_targets.extend([session.get('user_id'), session.get('user_email')])
+    explicit_targets = {str(target_user_id or '').strip(), str(target_email or '').strip().lower()} - {''}
+    ids_to_purge = [
+        uid for uid in raw_purge_targets
+        if uid and (str(uid).strip().lower() not in admin_own_ids or str(uid).strip().lower() in explicit_targets)
+    ]
+    if ids_to_purge:
+        purged_cnt = database.purge_user_cached_records(ids_to_purge)
+        with _area_sync_lock:
+            for uid in ids_to_purge:
+                _last_area_sync_by_user.pop(str(uid), None)
+        if purged_cnt:
+            log_debug(f"[impersonate] Purged {purged_cnt} stale per-user cached record(s) for {ids_to_purge}")
+
     # Switch active identity
     session['user_id'] = resolved_crm_id or resolved_email
     session['user_email'] = resolved_email or ''
@@ -5890,6 +6167,24 @@ def admin_stop_impersonation():
     """Restores the administrator identity from impersonation mode."""
     orig_admin = session.get('impersonator_admin')
     if orig_admin:
+        imp_uid = session.get('user_id')
+        imp_email = session.get('user_email')
+        admin_own_ids = {
+            str(orig_admin.get('id') or '').strip().lower(),
+            str(orig_admin.get('email') or '').strip().lower()
+        } - {''}
+        ids_to_purge = [
+            uid for uid in (imp_uid, imp_email)
+            if uid and str(uid).strip().lower() not in admin_own_ids
+        ]
+        if ids_to_purge:
+            purged_cnt = database.purge_user_cached_records(ids_to_purge)
+            with _area_sync_lock:
+                for uid in ids_to_purge:
+                    _last_area_sync_by_user.pop(str(uid), None)
+            if purged_cnt:
+                log_debug(f"[impersonate] Cleared {purged_cnt} per-user cached record(s) on stop for {ids_to_purge}")
+
         session['user_id'] = orig_admin.get('id')
         session['user_name'] = orig_admin.get('name', 'Administrator')
         session['user_email'] = orig_admin.get('email', '')
