@@ -850,6 +850,7 @@ window.toggleFranchiseBoundaries = function() {
     window.userFranchiseNames = {{ user_franchises | map(attribute='name') | list | tojson | safe }};
     window.isAdminUser = {{ is_admin | default(false) | tojson | safe }};
     window.isImpersonating = {{ is_impersonating | default(false) | tojson | safe }};
+    window.impersonatedUserId = {{ (session.get('user_id') if is_impersonating else none) | tojson | safe }};
     window.initialFranchiseBounds = {{ initial_franchise_bounds | default(none) | tojson | safe }};
     window.boundaryStyleConfig = {
         color: {{ boundary_color | tojson | safe }},

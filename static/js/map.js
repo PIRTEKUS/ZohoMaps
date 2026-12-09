@@ -325,9 +325,14 @@ async function initMap() {
     } else {
         const assignedBounds = getAssignedFranchiseLatLngBounds();
         if (isImpersonatedEntry && assignedBounds) {
-            // Impersonation: immediately center/fit on the impersonated user's franchise territory
+            // Impersonation: immediately center on the impersonated user's franchise home (~5mi radius)
             // rather than the Admin's own browser GPS/IP location.
-            focusMapOnAssignedBounds(assignedBounds);
+            const homeCenter = getAssignedFranchiseHomeCenter(assignedBounds);
+            if (homeCenter) {
+                focusMapOnHomeRadius(homeCenter, INITIAL_HOME_RADIUS_MILES);
+            } else {
+                focusMapOnAssignedBounds(assignedBounds);
+            }
         } else if (navigator.geolocation) {
             navigator.geolocation.getCurrentPosition(
                 (position) => {
@@ -339,15 +344,15 @@ async function initMap() {
                     window.userLat = pos.lat;
                     window.userLng = pos.lng;
                     if (assignedBounds && !isPositionNearBounds(pos, assignedBounds)) {
-                        focusMapOnAssignedBounds(assignedBounds);
+                        const homeCenter = getAssignedFranchiseHomeCenter(assignedBounds);
+                        if (homeCenter) {
+                            focusMapOnHomeRadius(homeCenter, INITIAL_HOME_RADIUS_MILES);
+                        } else {
+                            focusMapOnAssignedBounds(assignedBounds);
+                        }
                         return;
                     }
-                    setTimeout(() => {
-                        google.maps.event.trigger(map, 'resize');
-                        map.setCenter(pos);
-                        map.setZoom(10);
-                        google.maps.event.addListenerOnce(map, 'idle', loadMapData);
-                    }, 150);
+                    focusMapOnHomeRadius(pos, INITIAL_HOME_RADIUS_MILES);
                 },
                 () => { tryIPFallback(assignedBounds); },
                 { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
@@ -471,6 +476,52 @@ function focusMapOnAssignedBounds(bounds) {
     }, 150);
 }
 
+const INITIAL_HOME_RADIUS_MILES = 5.0;
+
+function buildRadiusBounds(centerPos, radiusMiles = INITIAL_HOME_RADIUS_MILES) {
+    const lat = Number(centerPos.lat);
+    const lng = Number(centerPos.lng);
+    const latDelta = radiusMiles / 69.0;
+    const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180.0));
+    const lngDelta = radiusMiles / (69.0 * cosLat);
+    const b = new google.maps.LatLngBounds();
+    b.extend(new google.maps.LatLng(lat - latDelta, lng - lngDelta));
+    b.extend(new google.maps.LatLng(lat + latDelta, lng + lngDelta));
+    return b;
+}
+
+function getAssignedFranchiseHomeCenter(assignedBounds) {
+    const fb = window.initialFranchiseBounds;
+    if (fb && Number.isFinite(Number(fb.center_lat)) && Number.isFinite(Number(fb.center_lng))) {
+        return { lat: Number(fb.center_lat), lng: Number(fb.center_lng) };
+    }
+    if (assignedBounds && !assignedBounds.isEmpty()) {
+        const c = assignedBounds.getCenter();
+        return { lat: c.lat(), lng: c.lng() };
+    }
+    return null;
+}
+
+function focusMapOnHomeRadius(centerPos, radiusMiles = INITIAL_HOME_RADIUS_MILES) {
+    if (!centerPos || !Number.isFinite(Number(centerPos.lat)) || !Number.isFinite(Number(centerPos.lng))) return;
+    const pos = { lat: Number(centerPos.lat), lng: Number(centerPos.lng) };
+    window.userLat = pos.lat;
+    window.userLng = pos.lng;
+    const targetBounds = buildRadiusBounds(pos, radiusMiles);
+
+    setTimeout(() => {
+        window.isProgrammaticMove = true;
+        google.maps.event.trigger(map, 'resize');
+        map.fitBounds(targetBounds, 0);
+        google.maps.event.addListenerOnce(map, 'idle', () => {
+            window.isProgrammaticMove = false;
+            const btn = document.getElementById('search-area-btn');
+            if (btn) btn.style.display = 'none';
+            loadMapData();
+        });
+    }, 150);
+}
+
 async function tryIPFallback(assignedBounds = null) {
     try {
         const res = await fetch('https://ipapi.co/json/');
@@ -478,21 +529,27 @@ async function tryIPFallback(assignedBounds = null) {
         if (data.latitude && data.longitude) {
             const ipPos = { lat: Number(data.latitude), lng: Number(data.longitude) };
             if (assignedBounds && !isPositionNearBounds(ipPos, assignedBounds)) {
-                focusMapOnAssignedBounds(assignedBounds);
+                const homeCenter = getAssignedFranchiseHomeCenter(assignedBounds);
+                if (homeCenter) {
+                    focusMapOnHomeRadius(homeCenter, INITIAL_HOME_RADIUS_MILES);
+                } else {
+                    focusMapOnAssignedBounds(assignedBounds);
+                }
                 return;
             }
-            window.userLat = ipPos.lat;
-            window.userLng = ipPos.lng;
-            map.setCenter(ipPos);
-            map.setZoom(8);
-            google.maps.event.addListenerOnce(map, 'idle', loadMapData);
+            focusMapOnHomeRadius(ipPos, INITIAL_HOME_RADIUS_MILES);
             return;
         }
     } catch (e) {
         console.error('IP fallback failed:', e);
     }
     if (assignedBounds) {
-        focusMapOnAssignedBounds(assignedBounds);
+        const homeCenter = getAssignedFranchiseHomeCenter(assignedBounds);
+        if (homeCenter) {
+            focusMapOnHomeRadius(homeCenter, INITIAL_HOME_RADIUS_MILES);
+        } else {
+            focusMapOnAssignedBounds(assignedBounds);
+        }
         return;
     }
     google.maps.event.addListenerOnce(map, 'idle', loadMapData);
@@ -538,6 +595,9 @@ async function loadMapData(forceIncludeHidden = false) {
 
         if (forceIncludeHidden || window.hasExplicitlyUnhiddenSecondary) {
             params.append('include_hidden', 'true');
+        }
+        if (window.isImpersonating && window.impersonatedUserId) {
+            params.set('impersonated_user_id', String(window.impersonatedUserId));
         }
 
         const res = await fetch('/api/map-data?' + params.toString());
@@ -826,7 +886,7 @@ function plotData(data) {
 // ── Shared popup content builder ──────────────────────────────────────────────
 window.buildPopupContent = function(item) {
     const addressKeys = ['Address', 'City', 'State', 'Zip', 'Country', 'Latitude', 'Longitude'];
-    let content = `<div class="info-window"><h3>${item.name}</h3><p style="margin-bottom:8px;"><strong>Module:</strong> ${item.module}</p><div class="info-details">`;
+    let content = `<div class="info-window"><h3>${item.name}</h3><p style="margin-bottom:8px;"><strong>Module:</strong> ${item.module}</p>${item.franchise_name ? `<p style="margin-bottom:8px;margin-top:-4px;font-size:0.8rem;color:#94a3b8;"><strong>Franchise:</strong> ${item.franchise_name}</p>` : ''}<div class="info-details">`;
 
     let addressHtml = '';
     addressKeys.forEach(k => { if (item.record_data[k]) addressHtml += `<div style="margin-bottom:2px;"><strong>${k}:</strong> ${item.record_data[k]}</div>`; });

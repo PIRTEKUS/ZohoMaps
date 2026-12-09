@@ -628,6 +628,9 @@ def get_franchise_records_bounds(franchise_ids):
         union_max_lat = None
         union_min_lng = None
         union_max_lng = None
+        primary_center_lat = None
+        primary_center_lng = None
+        primary_core_count = -1
 
         for pts in pts_by_fid.values():
             all_lats = sorted(p[0] for p in pts)
@@ -646,9 +649,13 @@ def get_franchise_records_bounds(franchise_ids):
                 f_max_lat = _percentile(core_lats, 0.95)
                 f_min_lng = _percentile(core_lngs, 0.05)
                 f_max_lng = _percentile(core_lngs, 0.95)
+                c_lat = _percentile(core_lats, 0.5)
+                c_lng = _percentile(core_lngs, 0.5)
             else:
                 f_min_lat, f_max_lat = med_lat - 0.12, med_lat + 0.12
                 f_min_lng, f_max_lng = med_lng - 0.15, med_lng + 0.15
+                c_lat = med_lat
+                c_lng = med_lng
 
             if (f_max_lat - f_min_lat) < 0.05:
                 mid_lat = (f_min_lat + f_max_lat) / 2.0
@@ -656,6 +663,11 @@ def get_franchise_records_bounds(franchise_ids):
             if (f_max_lng - f_min_lng) < 0.05:
                 mid_lng = (f_min_lng + f_max_lng) / 2.0
                 f_min_lng, f_max_lng = mid_lng - 0.05, mid_lng + 0.05
+
+            if len(core) > primary_core_count:
+                primary_core_count = len(core)
+                primary_center_lat = c_lat
+                primary_center_lng = c_lng
 
             union_min_lat = f_min_lat if union_min_lat is None else min(union_min_lat, f_min_lat)
             union_max_lat = f_max_lat if union_max_lat is None else max(union_max_lat, f_max_lat)
@@ -670,6 +682,8 @@ def get_franchise_records_bounds(franchise_ids):
             'max_lat': float(union_max_lat),
             'min_lng': float(union_min_lng),
             'max_lng': float(union_max_lng),
+            'center_lat': float(primary_center_lat),
+            'center_lng': float(primary_center_lng),
         }
     finally:
         conn.close()

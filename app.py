@@ -4399,13 +4399,17 @@ def get_map_data():
         max_lng = _clamp(float(request.args.get('max_lng', 180)), -180, 180)
     except (ValueError, TypeError):
         return jsonify({'error': 'Invalid map bounds parameters'}), 400
-    is_impersonating = bool(session.get('impersonator_admin'))
+    req_impersonated_uid = str(request.args.get('impersonated_user_id') or '').strip()
+    if req_impersonated_uid and not session.get('is_admin', False) and not session.get('impersonator_admin'):
+        return jsonify({'error': 'Forbidden'}), 403
+
+    is_impersonating = bool(session.get('impersonator_admin')) or bool(req_impersonated_uid)
     raw_do_sync = request.args.get('sync', 'false').lower() == 'true'
     # Never trigger viewport area-sync during impersonation: session['access_token'] belongs to the Admin,
     # which would pull out-of-territory records into the impersonated user's per-user cache.
     do_sync = raw_do_sync and not is_impersonating
     if raw_do_sync and is_impersonating:
-        log_debug(f"[map] Suppressed background area-sync for {session.get('user_id')} while impersonation is active.")
+        log_debug(f"[map] Suppressed background area-sync for {req_impersonated_uid or session.get('user_id')} while impersonation is active.")
 
     if do_sync:
         u_id = str(session.get('user_id', ''))
@@ -4441,6 +4445,14 @@ def get_map_data():
     # ── Global cache with franchise filter (authoritative) ───────────────────
     user_id  = session.get('user_id')
     is_admin = session.get('is_admin', False)
+    if req_impersonated_uid:
+        user_id = req_impersonated_uid
+        if session.get('impersonator_admin') and str(session.get('user_id') or '').strip() == req_impersonated_uid:
+            is_admin = bool(session.get('is_admin', False))
+        else:
+            resolved_imp = _resolve_crm_user_by_email(req_impersonated_uid, allow_network=False)
+            imp_profile = (resolved_imp.get('profile') or '').strip().lower() if resolved_imp else ''
+            is_admin = imp_profile in ('administrator', 'admin')
 
     # ── On-demand email → CRM ID resolution (checks both Regular Users & Team Users) ──
     if not is_admin and '@' in str(user_id):
@@ -4450,15 +4462,16 @@ def get_map_data():
             _numeric_id = resolved_u['id']
             _orig_email = str(user_id).strip().lower()
             database.set_global_setting(f'franchise_ids_{user_id}', '')
-            session['user_id'] = _numeric_id
-            session['user_email'] = _orig_email
-            if resolved_u.get('name'):
-                session['user_name'] = resolved_u['name']
+            if not req_impersonated_uid or bool(session.get('impersonator_admin')):
+                session['user_id'] = _numeric_id
+                session['user_email'] = _orig_email
+                if resolved_u.get('name'):
+                    session['user_name'] = resolved_u['name']
             try:
                 database.record_app_user(
                     user_id=_numeric_id,
                     email=_orig_email,
-                    name=session.get('user_name') or resolved_u.get('name'),
+                    name=(resolved_u.get('name') or session.get('user_name')),
                     role=resolved_u.get('role') or 'Standard',
                     profile=resolved_u.get('profile') or 'Team User'
                 )
@@ -4593,7 +4606,7 @@ def get_map_data():
     module_metadata = zoho_api.fetch_module_metadata(session['access_token'])
     if 'modules' in module_metadata:
         # Live fetch succeeded — update the DB cache so non-admins benefit later
-        if session.get('is_admin', False):
+        if is_admin:
             _cache_module_url_map(session['access_token'])
         for m in module_metadata['modules']:
             module_label_map[m['api_name']] = m.get('plural_label', m['api_name'])
@@ -4620,7 +4633,7 @@ def get_map_data():
             pass
 
     # Build a config lookup dict: for team users this includes shared configs automatically
-    configs = {c['module_name']: c for c in database.get_effective_configs(session.get('user_id'), session.get('is_admin', False))}
+    configs = {c['module_name']: c for c in database.get_effective_configs(user_id, is_admin)}
     
 
     include_hidden = request.args.get('include_hidden', 'false').lower() == 'true'
@@ -6150,7 +6163,7 @@ def admin_impersonate_user():
     session['user_id'] = resolved_crm_id or resolved_email
     session['user_email'] = resolved_email or ''
     session['user_name'] = target_name
-    session['is_admin'] = ('administrator' in target_profile.lower() or 'admin' in target_role.lower())
+    session['is_admin'] = (target_profile.strip().lower() in ('administrator', 'admin'))
 
     # Invalidate cached franchise lookup so fresh permissions are immediately evaluated
     if resolved_crm_id:
